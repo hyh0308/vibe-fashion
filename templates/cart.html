@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}장바구니 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container py-5">
+  <p class="eyebrow mb-2">YOUR PICKS</p>
+  <h1 class="display-6 fw-semibold mb-4">장바구니</h1>
+
+  {% if items %}
+    <div class="row g-4 align-items-start">
+      <div class="col-lg-8">
+        <form action="{{ url_for('shop.update_cart') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          {% for item in items %}
+            <article class="cart-item row align-items-center g-3 py-3 border-top">
+              <div class="col-3 col-md-2">
+                <img class="img-fluid rounded" src="{{ item.image }}" alt="{{ item.name }}">
+              </div>
+              <div class="col-9 col-md-4">
+                <p class="small text-secondary mb-1">{{ item.category }}</p>
+                <h2 class="h6 mb-2">{{ item.name }}</h2>
+                <strong>{{ format_price(item.price) }}원</strong>
+              </div>
+              <div class="col-6 col-md-2">
+                <label class="form-label small mb-1" for="quantity-{{ item.id }}">수량</label>
+                <input type="hidden" name="product_id" value="{{ item.id }}">
+                <input class="form-control form-control-sm" id="quantity-{{ item.id }}" name="quantity_{{ item.id }}" type="number" min="0" max="{{ item.stock }}" value="{{ item.quantity }}">
+              </div>
+              <div class="col-6 col-md-3 text-end">
+                <strong>{{ format_price(item.subtotal) }}원</strong>
+              </div>
+              <div class="col-md-1 text-end">
+                <button class="btn btn-sm btn-outline-secondary" type="submit" form="remove-{{ item.id }}" aria-label="{{ item.name }} 삭제">삭제</button>
+              </div>
+            </article>
+          {% endfor %}
+          <button class="btn btn-outline-dark btn-sm mt-3" type="submit">수량 변경 적용</button>
+        </form>
+
+        {% for item in items %}
+          <form id="remove-{{ item.id }}" action="{{ url_for('shop.remove_from_cart', product_id=item.id) }}" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          </form>
+        {% endfor %}
+      </div>
+
+      <aside class="col-lg-4">
+        <div class="card">
+          <div class="card-body p-4">
+            <h2 class="h5 mb-4">주문 요약</h2>
+            <p class="d-flex justify-content-between"><span>상품 금액</span><span>{{ format_price(total) }}원</span></p>
+            <p class="d-flex justify-content-between"><span>배송비</span><span>{% if shipping_fee(total) == 0 %}무료{% else %}{{ format_price(shipping_fee(total)) }}원{% endif %}</span></p>
+            <hr>
+            <p class="d-flex justify-content-between fw-semibold"><span>결제 예정 금액</span><span>{{ format_price(total + shipping_fee(total)) }}원</span></p>
+            <a class="btn btn-dark w-100 mt-2" href="{{ url_for('shop.checkout') }}">주문하기</a>
+            <a class="btn btn-link link-dark w-100 mt-2" href="{{ url_for('shop.index') }}">쇼핑 계속하기</a>
+          </div>
+        </div>
+      </aside>
+    </div>
+  {% else %}
+    <div class="text-center py-5">
+      <p class="h4 mb-2">장바구니가 비어 있어요.</p>
+      <p class="text-secondary mb-4">마음에 드는 아이템을 담아보세요.</p>
+      <a class="btn btn-dark" href="{{ url_for('shop.index') }}">쇼핑하러 가기</a>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

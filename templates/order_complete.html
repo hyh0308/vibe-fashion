@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}주문 완료 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container py-5">
+  <div class="order-success card border-0 mx-auto text-center">
+    <div class="card-body p-4 p-md-5">
+      <div class="success-mark mx-auto mb-4">✓</div>
+      <p class="eyebrow mb-2">ORDER COMPLETE</p>
+      <h1 class="display-6 fw-semibold mb-3">주문이 완료됐어요<span class="brand-mark">.</span></h1>
+      <p class="text-secondary">{{ order['customer_name'] }}님, VIBE-FASHION을 이용해 주셔서 감사합니다.</p>
+      <div class="order-details text-start border rounded p-3 my-4">
+        <p class="d-flex justify-content-between"><span class="text-secondary">주문 번호</span><strong>{{ order['reference'] }}</strong></p>
+        <p class="d-flex justify-content-between"><span class="text-secondary">주문 금액</span><strong>{{ format_price(order['total']) }}원</strong></p>
+        <p class="d-flex justify-content-between mb-0"><span class="text-secondary">주문 일시</span><strong>{{ order['created_at'] }}</strong></p>
+      </div>
+      <p class="small text-secondary">데모 스토어에서는 결제가 진행되지 않습니다.</p>
+      <a class="btn btn-dark mt-2" href="{{ url_for('shop.index') }}">계속 쇼핑하기</a>
+    </div>
+  </div>
+</section>
+{% endblock %}

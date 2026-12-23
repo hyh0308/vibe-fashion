@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}주문하기 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container py-5">
+  <p class="eyebrow mb-2">ALMOST YOURS</p>
+  <h1 class="display-6 fw-semibold mb-4">주문하기</h1>
+
+  <div class="row g-4">
+    <div class="col-lg-7">
+      <form class="card" action="{{ url_for('shop.checkout') }}" method="post">
+        <div class="card-body p-4">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <h2 class="h5 mb-4">배송 정보</h2>
+          <div class="mb-3">
+            <label class="form-label" for="name">받으실 분</label>
+            <input class="form-control" id="name" name="name" autocomplete="name" required value="{{ request.form.get('name', '') }}">
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="phone">연락처</label>
+            <input class="form-control" id="phone" name="phone" type="tel" autocomplete="tel" placeholder="010-0000-0000" required value="{{ request.form.get('phone', '') }}">
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="address">배송지</label>
+            <textarea class="form-control" id="address" name="address" autocomplete="street-address" rows="3" required>{{ request.form.get('address', '') }}</textarea>
+          </div>
+          <p class="small text-secondary">데모 주문이며 실제 결제는 이루어지지 않습니다.</p>
+          <button class="btn btn-dark w-100" type="submit">주문 확정하기</button>
+        </div>
+      </form>
+    </div>
+
+    <aside class="col-lg-5">
+      <div class="card">
+        <div class="card-body p-4">
+          <h2 class="h5 mb-4">주문 상품</h2>
+          {% for item in items %}
+            <p class="d-flex justify-content-between gap-3">
+              <span>{{ item.name }} <small class="text-secondary">× {{ item.quantity }}</small></span>
+              <strong class="text-nowrap">{{ format_price(item.subtotal) }}원</strong>
+            </p>
+          {% endfor %}
+          <hr>
+          <p class="d-flex justify-content-between fw-semibold"><span>총 주문 금액</span><span>{{ format_price(total) }}원</span></p>
+          <p class="small text-secondary mb-0">배송비 포함 · 5만원 이상 구매 시 무료배송</p>
+        </div>
+      </div>
+    </aside>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,265 @@
+/* 브랜드 색상은 변수로 모아 두어 쉽게 바꿀 수 있습니다. */
+:root {
+  --vibe-navy: #1a2a4a;
+  --vibe-coral: #ff6b5b;
+  --vibe-muted: #858b98;
+  --vibe-paper: #f5f6f8;
+}
+
+body {
+  color: var(--vibe-navy);
+  font-family: "Noto Sans KR", sans-serif;
+}
+
+.announcement {
+  color: #fff;
+  background: var(--vibe-navy);
+  font-size: 0.75rem;
+  letter-spacing: 0.12em;
+}
+
+.navbar-brand {
+  color: var(--vibe-navy);
+  font-family: "Playfair Display", "Noto Sans KR", serif;
+  letter-spacing: -0.05em;
+}
+
+.brand-mark {
+  color: var(--vibe-coral);
+}
+
+.navbar .nav-link {
+  color: var(--vibe-navy);
+  font-size: 0.9rem;
+}
+
+.navbar .nav-link:hover,
+.navbar .nav-link:focus {
+  color: var(--vibe-coral);
+}
+
+.btn-dark {
+  --bs-btn-bg: var(--vibe-navy);
+  --bs-btn-border-color: var(--vibe-navy);
+  --bs-btn-hover-bg: #263d68;
+  --bs-btn-hover-border-color: #263d68;
+  --bs-btn-active-bg: #122039;
+}
+
+.btn-outline-dark {
+  --bs-btn-color: var(--vibe-navy);
+  --bs-btn-border-color: var(--vibe-navy);
+  --bs-btn-hover-bg: var(--vibe-navy);
+  --bs-btn-hover-border-color: var(--vibe-navy);
+  --bs-btn-active-bg: #122039;
+}
+
+.btn-coral {
+  --bs-btn-color: #fff;
+  --bs-btn-bg: var(--vibe-coral);
+  --bs-btn-border-color: var(--vibe-coral);
+  --bs-btn-hover-color: #fff;
+  --bs-btn-hover-bg: #ed594a;
+  --bs-btn-hover-border-color: #ed594a;
+  --bs-btn-active-bg: #d94d40;
+  --bs-btn-active-border-color: #d94d40;
+}
+
+.hero-section {
+  min-height: 520px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: #fff;
+  background: linear-gradient(120deg, var(--vibe-navy) 0%, #101827 62%, #05070b 100%);
+}
+
+.hero-content {
+  padding-top: clamp(5rem, 12vw, 9rem);
+  padding-bottom: clamp(5rem, 12vw, 9rem);
+}
+
+.hero-eyebrow {
+  color: #ffb0a7;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+}
+
+.hero-title {
+  color: #fff;
+  font-family: "Playfair Display", "Noto Sans KR", serif;
+  font-size: clamp(2.4rem, 6vw, 4.8rem);
+  font-weight: 600;
+  letter-spacing: -0.055em;
+  line-height: 1.35;
+  word-break: keep-all;
+}
+
+.hero-description,
+.hero-note {
+  color: #d1d6e0;
+}
+
+.hero-cta {
+  min-width: 180px;
+  padding: 0.85rem 1.4rem;
+  font-weight: 700;
+}
+
+#products .eyebrow {
+  color: var(--vibe-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+}
+
+#products h2,
+.product-card h3 {
+  color: var(--vibe-navy);
+  letter-spacing: -0.04em;
+}
+
+/* 기본 상품 목록은 넓은 화면에서 네 장씩 나란히 표시합니다. */
+.product-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1.5rem;
+  margin: 0;
+  --bs-gutter-x: 0;
+  --bs-gutter-y: 0;
+}
+
+.product-grid > .col {
+  width: auto;
+  max-width: 100%;
+  padding: 0;
+}
+
+.product-card {
+  position: relative;
+  border-radius: 0.75rem;
+  background: #fff;
+  transition: transform 200ms ease, box-shadow 200ms ease;
+}
+
+.product-card:hover {
+  z-index: 1;
+  transform: scale(1.02);
+  box-shadow: 0 1rem 2.5rem rgb(26 42 74 / 18%);
+}
+
+.product-image-wrap {
+  overflow: hidden;
+  border-radius: 0.75rem 0.75rem 0 0;
+  background: var(--vibe-paper);
+}
+
+.product-image {
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  transition: transform 250ms ease;
+}
+
+.product-card .card-body h3 {
+  font-size: 1rem;
+}
+
+.product-price {
+  color: var(--vibe-navy);
+  font-size: 1rem;
+  font-weight: 800;
+}
+
+.product-tag,
+.discount-badge {
+  color: #fff;
+  background: var(--vibe-coral);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.product-card .card-footer .btn:hover {
+  color: #fff;
+  border-color: var(--vibe-coral);
+  background: var(--vibe-coral);
+}
+
+.cart-item img {
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+}
+
+.order-success {
+  max-width: 640px;
+}
+
+.success-mark {
+  width: 3.5rem;
+  height: 3.5rem;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--vibe-coral);
+  font-size: 1.5rem;
+}
+
+.order-details {
+  font-size: 0.9rem;
+}
+
+.site-footer {
+  background: var(--vibe-paper);
+}
+
+/* 모바일에서는 한 줄에 카드 하나, 태블릿에서는 두 개로 배치합니다. */
+@media (min-width: 769px) and (max-width: 991.98px) {
+  .product-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .hero-section {
+    min-height: 440px;
+  }
+
+  .hero-content {
+    padding-top: 5rem;
+    padding-bottom: 5rem;
+  }
+
+  .hero-eyebrow {
+    font-size: 0.65rem;
+  }
+
+  .product-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+  }
+
+  .product-image {
+    aspect-ratio: 4 / 3;
+  }
+
+  .product-card:hover {
+    transform: translateY(-2px);
+  }
+
+  #products > .row.align-items-end > .col-12 {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
