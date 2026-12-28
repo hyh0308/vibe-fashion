@@ -14,7 +14,7 @@ class RedactingRequestHandler(WSGIRequestHandler):
     def log_request(self, code="-", size="-"):
         path = getattr(self, "path", "")
         clean_path = path.partition("?")[0]
-        if clean_path not in ("/auth/confirm", "/auth/reset-password"):
+        if clean_path not in ("/auth/confirm", "/auth/reset-password", "/auth/callback"):
             return super().log_request(code, size)
         try:
             self.path = clean_path
@@ -35,6 +35,12 @@ def create_app(test_config=None):
         SUPABASE_URL=os.environ.get("SUPABASE_URL", ""),
         SUPABASE_PUBLISHABLE_KEY=os.environ.get("SUPABASE_PUBLISHABLE_KEY", ""),
         SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
+        AUTH_SESSION_DIR=os.getenv("AUTH_SESSION_DIR")
+        or (
+            "/home/vibe-fashion-auth-sessions"
+            if os.getenv("WEBSITE_SITE_NAME")
+            else str(Path(app.instance_path) / "auth-sessions")
+        ),
     )
 
     if test_config:

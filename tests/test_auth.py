@@ -1,20 +1,26 @@
+import os
+import secrets
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
 from app import RedactingRequestHandler, create_app
+from routes.auth import FileSessionStore
 
 
 class AuthTestCase(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
+        self.session_dir = Path(self.temp_dir.name) / "sessions"
         self.app = create_app({
             "TESTING": True,
             "SECRET_KEY": "test-key",
@@ -22,12 +28,14 @@ class AuthTestCase(unittest.TestCase):
             "SUPABASE_URL": "https://example.supabase.co",
             "SUPABASE_PUBLISHABLE_KEY": "test-key",
             "SITE_URL": "https://shop.example",
+            "AUTH_SESSION_DIR": str(self.session_dir),
         })
         self.client = self.app.test_client()
         self.requests = []
         self.user = {
             "id": "user-1", "app_metadata": {}, "user_metadata": {},
             "aud": "authenticated", "created_at": "2024-01-01T00:00:00Z",
+            "email": "test@example.com",
         }
         self.auth_response = {
             "user": self.user, "access_token": "fake-access-token",
@@ -100,7 +108,7 @@ class AuthTestCase(unittest.TestCase):
             self.assertNotIn("user_id", browser_session)
 
     def test_development_access_log_omits_auth_callback_query(self):
-        for path in ("/auth/confirm", "/auth/reset-password"):
+        for path in ("/auth/confirm", "/auth/reset-password", "/auth/callback"):
             with self.subTest(path=path):
                 handler = object.__new__(RedactingRequestHandler)
                 handler.path = f"{path}?code=fake-code"
@@ -133,7 +141,13 @@ class AuthTestCase(unittest.TestCase):
         response = self.post("/auth/login", email="test@example.com", password="secret123")
         self.assertEqual(response.location, "/mypage")
         self.assert_no_tokens_in_session()
-        self.assertEqual(self.post("/auth/logout").location, "/auth/login")
+        restored = SimpleNamespace(user=SimpleNamespace(id="user-1"))
+        with patch.object(SyncGoTrueClient, "set_session", return_value=restored) as restore:
+            with patch.object(SyncGoTrueClient, "sign_out") as sign_out:
+                self.assertEqual(self.post("/auth/logout").location, "/auth/login")
+        restore.assert_called_once_with("fake-access-token", "fake-refresh-token")
+        sign_out.assert_called_once_with()
+        self.assertEqual(list(self.session_dir.glob("*.session")), [])
         self.assertEqual(self.client.get("/mypage").location, "/auth/login?error=login_required")
 
     def test_password_recovery_pkce_exchange_and_update_use_same_client(self):
@@ -201,8 +215,10 @@ class AuthTestCase(unittest.TestCase):
 
     def test_token_hash_paths_are_separate_and_use_correct_types(self):
         with patch.object(SyncGoTrueClient, "verify_otp", autospec=True) as verify:
-            from types import SimpleNamespace
-            verify.return_value = SimpleNamespace(user=SimpleNamespace(id="user-1"), session=object())
+            verify.return_value = SimpleNamespace(
+                user=SimpleNamespace(id="user-1", email="test@example.com"),
+                session=SimpleNamespace(access_token="fake-access-token", refresh_token="fake-refresh-token"),
+            )
             response = self.client.get("/auth/confirm?token_hash=fake-hash&type=signup")
             self.assertEqual(response.location, "/mypage")
             self.assertEqual(verify.call_args.args[1], {"token_hash": "fake-hash", "type": "email"})
@@ -213,6 +229,169 @@ class AuthTestCase(unittest.TestCase):
             self.assertEqual(verify.call_args.args[1], {"token_hash": "fake-hash", "type": "recovery"})
         response = self.client.get("/auth/confirm?code=fake-code&token_hash=fake-hash&type=email")
         self.assertEqual(response.location, "/auth/login?error=invalid_link")
+
+    def test_microsoft_pkce_login_and_callback(self):
+        response = self.client.get("/auth/microsoft")
+        self.assertEqual(response.status_code, 302)
+        parsed = urlsplit(response.location)
+        self.assertEqual(parsed.path, "/auth/v1/authorize")
+        query = parse_qs(parsed.query)
+        self.assertEqual(query["provider"], ["azure"])
+        self.assertEqual(query["redirect_to"], ["https://shop.example/auth/callback"])
+        self.assertEqual(query["scopes"], ["email"])
+        self.assertEqual(query["code_challenge_method"], ["s256"])
+        with self.client.session_transaction() as browser_session:
+            verifier = browser_session["pkce_social"]["value"]
+
+        response = self.client.get("/auth/callback?code=fake-code")
+        self.assertEqual(response.location, "/mypage")
+        self.assertEqual(
+            self.requests[-1][2]["body"],
+            {"auth_code": "fake-code", "code_verifier": verifier},
+        )
+        with self.client.session_transaction() as browser_session:
+            self.assertEqual(browser_session["user_id"], "user-1")
+            self.assertEqual(browser_session["email"], "test@example.com")
+            self.assertNotIn("pkce_social", browser_session)
+        self.assert_no_tokens_in_session()
+        self.assertEqual(self.client.get("/mypage").status_code, 200)
+
+    def test_callback_requires_verifier_and_handles_exchange_failure(self):
+        self.assertEqual(
+            self.client.get("/auth/callback?code=fake-code").location,
+            "/auth/login?error=callback_failed",
+        )
+        self.assertEqual(self.requests, [])
+        self.client.get("/auth/microsoft")
+        self.error = AuthApiError("fake-code", 400, "bad_code_verifier")
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            response = self.client.get("/auth/callback?code=fake-code")
+        self.assertEqual(response.location, "/auth/login?error=callback_failed")
+        self.assertNotIn("fake-code", str(logs.output))
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("pkce_social", browser_session)
+            self.assertNotIn("user_id", browser_session)
+
+    def test_callback_without_email_fails_without_creating_session(self):
+        self.client.get("/auth/microsoft")
+        self.user.pop("email")
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get("/auth/callback?code=fake-code")
+        self.assertEqual(response.location, "/auth/login?error=callback_failed")
+        self.assertEqual(list(self.session_dir.glob("*.session")), [])
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("user_id", browser_session)
+
+    def test_login_fails_if_session_storage_is_unavailable(self):
+        with patch.object(FileSessionStore, "set", side_effect=OSError("offline")):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.post("/auth/login", email="test@example.com", password="secret123")
+        self.assertEqual(response.location, "/auth/login?error=auth_error")
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("user_id", browser_session)
+        self.assert_no_tokens_in_session()
+
+    def test_protected_page_fails_closed_when_session_storage_is_unavailable(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with patch.object(FileSessionStore, "get", side_effect=OSError("offline")):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.client.get("/mypage")
+        self.assertEqual(response.location, "/auth/login?error=auth_error")
+
+    def test_session_file_is_encrypted_and_shared_between_app_instances(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with self.client.session_transaction() as browser_session:
+            session_id = browser_session["auth_session_id"]
+        session_file = self.session_dir / f"{session_id}.session"
+        data = session_file.read_bytes()
+        self.assertNotIn(b"fake-access-token", data)
+        self.assertNotIn(b"fake-refresh-token", data)
+        self.assert_no_tokens_in_session()
+
+        other_app = create_app({
+            "TESTING": True,
+            "SECRET_KEY": "test-key",
+            "DATABASE": str(Path(self.temp_dir.name) / "other.sqlite"),
+            "AUTH_SESSION_DIR": str(self.session_dir),
+        })
+        other_client = other_app.test_client()
+        other_client.set_cookie("session", self.client.get_cookie("session").value)
+        self.assertEqual(other_client.get("/mypage").status_code, 200)
+
+    def test_expired_session_is_removed(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with self.client.session_transaction() as browser_session:
+            session_file = self.session_dir / f'{browser_session["auth_session_id"]}.session'
+        future = time.time() + 30 * 24 * 60 * 60 + 60
+        with patch("routes.auth.time.time", return_value=future):
+            response = self.client.get("/mypage")
+        self.assertEqual(response.location, "/auth/login?error=login_required")
+        self.assertFalse(session_file.exists())
+
+    def test_expired_files_are_cleaned_when_a_new_session_is_created(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        old_file = next(self.session_dir.glob("*.session"))
+        expired_time = time.time() - 31 * 24 * 60 * 60
+        os.utime(old_file, (expired_time, expired_time))
+        with self.client.session_transaction() as browser_session:
+            browser_session.clear()
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.assertFalse(old_file.exists())
+        self.assertEqual(len(list(self.session_dir.glob("*.session"))), 1)
+
+    def test_tampered_session_file_is_rejected(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with self.client.session_transaction() as browser_session:
+            session_file = self.session_dir / f'{browser_session["auth_session_id"]}.session'
+        session_file.write_bytes(b"tampered")
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get("/mypage")
+        self.assertEqual(response.location, "/auth/login?error=auth_error")
+
+    def test_session_id_cannot_traverse_storage_directory(self):
+        with self.app.app_context():
+            with self.assertRaises(ValueError):
+                FileSessionStore().get("../outside")
+
+    def test_session_file_cannot_be_substituted_for_another_id(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        original = next(self.session_dir.glob("*.session"))
+        other_id = secrets.token_urlsafe(32)
+        (self.session_dir / f"{other_id}.session").write_bytes(original.read_bytes())
+        with self.app.app_context():
+            with self.assertRaises(ValueError):
+                FileSessionStore().get(other_id)
+
+    def test_azure_uses_persistent_home_for_sessions(self):
+        with patch.dict(os.environ, {"WEBSITE_SITE_NAME": "test-app", "AUTH_SESSION_DIR": ""}):
+            app = create_app({
+                "TESTING": True,
+                "DATABASE": str(Path(self.temp_dir.name) / "azure.sqlite"),
+            })
+        self.assertEqual(app.config["AUTH_SESSION_DIR"], "/home/vibe-fashion-auth-sessions")
+
+    def test_get_logout_revokes_and_invalidates_old_cookie(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        old_cookie = self.client.get_cookie("session").value
+        restored = SimpleNamespace(user=SimpleNamespace(id="user-1"))
+        with patch.object(SyncGoTrueClient, "set_session", return_value=restored):
+            with patch.object(SyncGoTrueClient, "sign_out") as sign_out:
+                response = self.client.get("/auth/logout")
+        self.assertEqual(response.location, "/")
+        sign_out.assert_called_once_with()
+        stale_client = self.app.test_client()
+        stale_client.set_cookie("session", old_cookie)
+        self.assertEqual(stale_client.get("/mypage").location, "/auth/login?error=login_required")
+
+    def test_logout_failure_clears_session_and_reports_error(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with patch.object(SyncGoTrueClient, "set_session", side_effect=AuthApiError("error", 400, None)):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.client.get("/auth/logout")
+        self.assertEqual(response.location, "/auth/login?error=logout_failed")
+        self.assertEqual(list(self.session_dir.glob("*.session")), [])
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("user_id", browser_session)
 
     def test_auth_forms_require_csrf(self):
         for path in ("/auth/login", "/auth/signup", "/auth/forgot-password", "/auth/reset-password", "/auth/logout"):

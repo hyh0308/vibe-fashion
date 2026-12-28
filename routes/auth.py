@@ -1,6 +1,16 @@
+import base64
+import json
+import os
+import re
+import secrets
+import time
 from functools import wraps
+from pathlib import Path
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from flask import Blueprint, current_app, redirect, render_template, request, session, url_for
 from supabase import ClientOptions, create_client
 from supabase_auth import SyncSupportedStorage
@@ -19,7 +29,128 @@ MESSAGES = {
     "login_required": "로그인이 필요합니다.",
     "reset_sent": "계정이 존재하면 비밀번호 재설정 메일을 보내드립니다. 요청한 브라우저에서 링크를 열어 주세요.",
     "password_reset": "비밀번호가 변경되었습니다. 새 비밀번호로 로그인해 주세요.",
+    "callback_failed": "소셜 로그인에 실패했습니다. 다시 시도해 주세요.",
+    "logout_failed": "앱에서는 로그아웃했지만 인증 서버의 세션을 종료하지 못했습니다.",
 }
+
+AUTH_SESSION_TTL = 30 * 24 * 60 * 60
+SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+class FileSessionStore:
+    def __init__(self):
+        self.directory = Path(current_app.config["AUTH_SESSION_DIR"])
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        secret = current_app.config["SECRET_KEY"]
+        if isinstance(secret, str):
+            secret = secret.encode("utf-8")
+        key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"vibe-fashion-auth-session",
+        ).derive(secret)
+        self.cipher = Fernet(base64.urlsafe_b64encode(key))
+
+    def path(self, key):
+        if not isinstance(key, str) or not SESSION_ID_PATTERN.fullmatch(key):
+            raise ValueError("유효하지 않은 인증 세션입니다.")
+        return self.directory / f"{key}.session"
+
+    def set(self, key, value, ex):
+        path = self.path(key)
+        self.cleanup()
+        payload = json.dumps({
+            "id": key,
+            "expires_at": time.time() + ex,
+            "tokens": value,
+        }).encode("utf-8")
+        encrypted = self.cipher.encrypt(payload)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(encrypted)
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+        return True
+
+    def get(self, key):
+        path = self.path(key)
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as file:
+                encrypted = file.read(65537)
+        except FileNotFoundError:
+            return None
+        if len(encrypted) > 65536:
+            raise ValueError("인증 세션 데이터가 너무 큽니다.")
+        try:
+            payload = json.loads(self.cipher.decrypt(encrypted))
+        except InvalidToken as error:
+            raise ValueError("인증 세션을 검증하지 못했습니다.") from error
+        if not isinstance(payload, dict) or payload.get("id") != key:
+            raise ValueError("인증 세션이 일치하지 않습니다.")
+        expires_at = payload.get("expires_at")
+        if not isinstance(expires_at, (int, float)):
+            raise ValueError("인증 세션 만료 시간이 유효하지 않습니다.")
+        if expires_at <= time.time():
+            path.unlink(missing_ok=True)
+            return None
+        tokens = payload.get("tokens")
+        if not isinstance(tokens, str):
+            raise ValueError("인증 세션 데이터가 유효하지 않습니다.")
+        return tokens
+
+    def exists(self, key):
+        return self.get(key) is not None
+
+    def delete(self, key):
+        self.path(key).unlink(missing_ok=True)
+
+    def cleanup(self):
+        cutoff = time.time() - AUTH_SESSION_TTL
+        with os.scandir(self.directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".session"):
+                    continue
+                if not SESSION_ID_PATTERN.fullmatch(entry.name[:-8]):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.unlink(entry.path)
+                except FileNotFoundError:
+                    continue
+
+
+def session_store():
+    return FileSessionStore()
+
+
+def auth_key(session_id):
+    return session_id
+
+
+def save_auth_session(result):
+    if not result.user or not result.session:
+        raise RuntimeError("인증 응답에 사용자 또는 세션이 없습니다.")
+    store = session_store()
+    session_id = secrets.token_urlsafe(32)
+    tokens = json.dumps({
+        "access_token": result.session.access_token,
+        "refresh_token": result.session.refresh_token,
+    })
+    if not store.set(auth_key(session_id), tokens, ex=AUTH_SESSION_TTL):
+        raise RuntimeError("인증 세션을 저장하지 못했습니다.")
+    old_session_id = session.get("auth_session_id")
+    if old_session_id:
+        store.delete(auth_key(old_session_id))
+    session["auth_session_id"] = session_id
+    session["user_id"] = str(result.user.id)
+    if result.user.email:
+        session["email"] = result.user.email
+    else:
+        session.pop("email", None)
 
 
 def login_required(view):
@@ -27,6 +158,17 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if not session.get("user_id"):
             return redirect(url_for("auth.login", error="login_required"))
+        session_id = session.get("auth_session_id")
+        if not session_id:
+            session.clear()
+            return redirect(url_for("auth.login", error="login_required"))
+        try:
+            if not session_store().exists(auth_key(session_id)):
+                session.clear()
+                return redirect(url_for("auth.login", error="login_required"))
+        except (OSError, RuntimeError, ValueError):
+            current_app.logger.error("인증 세션 저장소에 연결하지 못했습니다.")
+            return redirect(url_for("auth.login", error="auth_error"))
         return view(*args, **kwargs)
 
     return wrapped
@@ -108,13 +250,13 @@ def login():
             if not result.user or not result.session:
                 current_app.logger.error("로그인 응답에 사용자 또는 세션이 없습니다.")
                 return redirect(url_for("auth.login", error="auth_error"))
-            session["user_id"] = str(result.user.id)
+            save_auth_session(result)
             return redirect("/mypage")
         except AuthError as error:
             code = getattr(error, "code", None)
             message = code if code in ("email_not_confirmed", "invalid_credentials") else "auth_error"
             return auth_failure("auth.login", message)
-        except (httpx.HTTPError, RuntimeError):
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError):
             return auth_failure("auth.login")
     return auth_page("auth/login.html")
 
@@ -171,12 +313,52 @@ def confirm():
         if not result.user or not result.session:
             current_app.logger.error("이메일 인증 응답에 사용자 또는 세션이 없습니다.")
             return redirect(url_for("auth.login", error="invalid_link"))
-        session["user_id"] = str(result.user.id)
+        save_auth_session(result)
         return redirect("/mypage")
     except AuthError:
         return auth_failure("auth.login", "invalid_link")
-    except (httpx.HTTPError, RuntimeError):
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
         return auth_failure("auth.login")
+
+
+@auth.get("/auth/microsoft")
+def microsoft():
+    PKCEStorage("social").clear()
+    try:
+        result = supabase_client("social").auth.sign_in_with_oauth({
+            "provider": "azure",
+            "options": {
+                "redirect_to": f'{current_app.config["SITE_URL"]}/auth/callback',
+                "scopes": "email",
+            },
+        })
+        if not result.url:
+            raise RuntimeError("소셜 로그인 URL이 없습니다.")
+        return redirect(result.url)
+    except (AuthError, httpx.HTTPError, RuntimeError, ValueError):
+        PKCEStorage("social").clear()
+        return auth_failure("auth.login", "callback_failed")
+
+
+@auth.get("/auth/callback")
+def callback():
+    code = request.args.get("code", "")
+    if not code or not PKCEStorage("social").has_verifier():
+        PKCEStorage("social").clear()
+        return redirect(url_for("auth.login", error="callback_failed"))
+    try:
+        try:
+            result = supabase_client("social").auth.exchange_code_for_session(
+                {"auth_code": code}
+            )
+        finally:
+            PKCEStorage("social").clear()
+        if not result.user or not result.session or not result.user.email:
+            raise RuntimeError("소셜 로그인 응답에 사용자 또는 이메일이 없습니다.")
+        save_auth_session(result)
+        return redirect("/mypage")
+    except (AuthError, httpx.HTTPError, OSError, RuntimeError, ValueError):
+        return auth_failure("auth.login", "callback_failed")
 
 
 @auth.route("/auth/forgot-password", methods=["GET", "POST"])
@@ -254,13 +436,43 @@ def reset_password():
     return auth_page("auth/reset_password.html")
 
 
-@auth.post("/auth/logout")
+@auth.route("/auth/logout", methods=["GET", "POST"])
 def logout():
-    session.pop("user_id", None)
-    PKCEStorage("signup").clear()
-    PKCEStorage("recovery").clear()
-    session.pop("password_reset", None)
-    return redirect(url_for("auth.login"))
+    session_id = session.get("auth_session_id")
+    user_id = session.get("user_id")
+    failed = False
+    if session_id and user_id:
+        store = None
+        try:
+            store = session_store()
+            raw_tokens = store.get(auth_key(session_id))
+            if not raw_tokens:
+                raise RuntimeError("인증 세션을 찾을 수 없습니다.")
+            tokens = json.loads(raw_tokens)
+            client = supabase_client()
+            result = client.auth.set_session(tokens["access_token"], tokens["refresh_token"])
+            if not result.user or str(result.user.id) != user_id:
+                raise RuntimeError("인증 세션의 사용자가 일치하지 않습니다.")
+            client.auth.sign_out()
+        except (AuthError, httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            current_app.logger.error("Supabase 로그아웃을 완료하지 못했습니다.")
+            failed = True
+        finally:
+            if store is not None:
+                try:
+                    store.delete(auth_key(session_id))
+                except (OSError, ValueError):
+                    current_app.logger.error("로그아웃한 인증 세션을 삭제하지 못했습니다.")
+                    failed = True
+    elif user_id:
+        current_app.logger.error("Supabase 로그아웃을 위한 세션이 없습니다.")
+        failed = True
+    session.clear()
+    if failed:
+        return redirect(url_for("auth.login", error="logout_failed"))
+    if request.method == "POST":
+        return redirect(url_for("auth.login"))
+    return redirect(url_for("shop.index"))
 
 
 @auth.get("/mypage")
