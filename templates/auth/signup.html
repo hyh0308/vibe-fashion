@@ -1,0 +1,13 @@
+{% extends "auth/layout.html" %}
+{% block title %}회원가입 | VIBE-FASHION{% endblock %}
+{% block heading %}회원가입{% endblock %}
+{% block auth_content %}
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <div class="mb-3"><label class="form-label" for="email">이메일</label><input class="form-control" id="email" name="email" type="email" autocomplete="email" required></div>
+  <div class="mb-3"><label class="form-label" for="password">비밀번호</label><input class="form-control" id="password" name="password" type="password" minlength="6" autocomplete="new-password" required></div>
+  <div class="mb-3"><label class="form-label" for="password_confirm">비밀번호 확인</label><input class="form-control" id="password_confirm" name="password_confirm" type="password" minlength="6" autocomplete="new-password" required></div>
+  <button class="btn btn-dark w-100" type="submit">회원가입</button>
+</form>
+<p class="mt-3"><a href="{{ url_for('auth.login') }}">로그인</a></p>
+{% endblock %}

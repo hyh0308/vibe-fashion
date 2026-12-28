@@ -1,0 +1,10 @@
+{% extends "auth/layout.html" %}
+{% block title %}마이페이지 | VIBE-FASHION{% endblock %}
+{% block heading %}마이페이지{% endblock %}
+{% block auth_content %}
+<p>로그인되었습니다.</p>
+<form method="post" action="{{ url_for('auth.logout') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button class="btn btn-outline-dark" type="submit">로그아웃</button>
+</form>
+{% endblock %}

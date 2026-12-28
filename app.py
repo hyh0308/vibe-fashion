@@ -4,8 +4,23 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from flask import Flask, g
+from werkzeug.serving import WSGIRequestHandler
 
+from routes.auth import auth
 from routes.shop import shop, initialize_database
+
+
+class RedactingRequestHandler(WSGIRequestHandler):
+    def log_request(self, code="-", size="-"):
+        path = getattr(self, "path", "")
+        clean_path = path.partition("?")[0]
+        if clean_path not in ("/auth/confirm", "/auth/reset-password"):
+            return super().log_request(code, size)
+        try:
+            self.path = clean_path
+            return super().log_request(code, size)
+        finally:
+            self.path = path
 
 
 def create_app(test_config=None):
@@ -19,6 +34,7 @@ def create_app(test_config=None):
         or str(Path(app.instance_path) / "vibe-fashion.sqlite"),
         SUPABASE_URL=os.environ.get("SUPABASE_URL", ""),
         SUPABASE_PUBLISHABLE_KEY=os.environ.get("SUPABASE_PUBLISHABLE_KEY", ""),
+        SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
     )
 
     if test_config:
@@ -38,6 +54,7 @@ def create_app(test_config=None):
         initialize_database()
 
     app.register_blueprint(shop)
+    app.register_blueprint(auth)
     return app
 
 
@@ -46,4 +63,7 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
+    app.run(
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+        request_handler=RedactingRequestHandler,
+    )

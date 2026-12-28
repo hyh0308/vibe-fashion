@@ -1,0 +1,7 @@
+{% extends "auth/layout.html" %}
+{% block title %}회원가입 완료 | VIBE-FASHION{% endblock %}
+{% block heading %}회원가입 완료{% endblock %}
+{% block auth_content %}
+<div class="alert alert-success" role="status">인증 메일을 보냈습니다. 가입을 요청한 브라우저에서 메일의 링크를 열어 인증을 완료해 주세요.</div>
+<a href="{{ url_for('auth.login') }}">로그인으로 돌아가기</a>
+{% endblock %}
