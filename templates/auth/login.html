@@ -9,5 +9,6 @@
   <button class="btn btn-dark w-100" type="submit">로그인</button>
 </form>
 <a class="btn btn-outline-dark w-100 mt-3" href="{{ url_for('auth.microsoft') }}">Microsoft로 로그인</a>
+<a class="btn w-100 mt-2" style="background-color:#FEE500;color:#000;" href="{{ url_for('auth.kakao') }}"><i class="bi bi-chat-fill me-1"></i>카카오로 로그인</a>
 <div class="d-flex justify-content-between mt-3"><a href="{{ url_for('auth.signup') }}">회원가입</a><a href="{{ url_for('auth.forgot_password') }}">비밀번호 찾기</a></div>
 {% endblock %}

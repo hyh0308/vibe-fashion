@@ -340,6 +340,24 @@ def microsoft():
         return auth_failure("auth.login", "callback_failed")
 
 
+@auth.get("/auth/kakao")
+def kakao():
+    PKCEStorage("social").clear()
+    try:
+        result = supabase_client("social").auth.sign_in_with_oauth({
+            "provider": "kakao",
+            "options": {
+                "redirect_to": f'{current_app.config["SITE_URL"]}/auth/callback',
+            },
+        })
+        if not result.url:
+            raise RuntimeError("소셜 로그인 URL이 없습니다.")
+        return redirect(result.url)
+    except (AuthError, httpx.HTTPError, RuntimeError, ValueError):
+        PKCEStorage("social").clear()
+        return auth_failure("auth.login", "callback_failed")
+
+
 @auth.get("/auth/callback")
 def callback():
     code = request.args.get("code", "")
