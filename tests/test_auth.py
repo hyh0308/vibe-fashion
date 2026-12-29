@@ -15,7 +15,7 @@ from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
 from app import RedactingRequestHandler, create_app
-from routes.auth import FileSessionStore, get_orders, get_profile, get_refunds, user_supabase_client
+from routes.auth import FileSessionStore, get_orders, get_profile, get_refunds, refund_preview, user_supabase_client
 
 
 class AuthTestCase(unittest.TestCase):
@@ -491,6 +491,10 @@ class AuthTestCase(unittest.TestCase):
                 self.assertEqual(len(get_orders()), 501)
         self.assertEqual(client.table.call_count, 2)
         self.assertEqual(query.eq.call_count, 2)
+        client.table.return_value.select.assert_called_with(
+            "id,order_number,created_at,total_amount,shipping_fee_text:shipping_fee::text,status,"
+            "items:order_items(product_name,color,size,quantity,price,price_text:price::text)"
+        )
         query.eq.assert_called_with("profile_id", "user-1")
         query.eq.return_value.order.assert_called_with("created_at", desc=True)
         query.eq.return_value.order.return_value.order.assert_called_with("id", desc=True)
@@ -509,7 +513,9 @@ class AuthTestCase(unittest.TestCase):
         orders = [{
             "id": f"11111111-1111-4111-8111-{index:012d}", "order_number": f"ORDER-{index}",
             "status": status, "created_at": "2026-12-29T10:00:00Z", "total_amount": 43000,
-            "items": [{"product_name": "티셔츠", "color": "블랙", "size": "M", "quantity": 2, "price": 20000}],
+            "shipping_fee_text": "3000",
+            "items": [{"product_name": "티셔츠", "color": "블랙", "size": "M", "quantity": 2,
+                       "price": 20000, "price_text": "20000"}],
         } for index, status in enumerate(statuses)]
         with patch("routes.auth.get_orders", return_value=orders):
             response = self.client.get("/mypage?tab=orders")
@@ -523,10 +529,40 @@ class AuthTestCase(unittest.TestCase):
         self.assertLess(html.index("ORDER-0"), html.index("ORDER-8"))
         self.assertEqual(html.count(">환불 신청</button>"), 1)
         self.assertIn(f'/order/{orders[4]["id"]}/refund', html)
+        self.assertIn('data-bs-toggle="modal"', html)
+        self.assertIn('data-shipping="3000"', html)
+        self.assertIn("예상 환불 금액", html)
+        self.assertIn(">신청하기</button>", html)
         for category in ("단순변심", "상품불량", "배송오류", "사이즈불일치", "기타"):
             self.assertIn(f'<option value="{category}">{category}</option>', html)
         self.assertIn('id="orders-panel" role="tabpanel"', html)
         self.assertIn("접수만으로 실제 결제가 취소되지는 않습니다", html)
+
+    def test_refund_preview_rejects_missing_or_invalid_amounts(self):
+        order = {"shipping_fee_text": "0", "items": [{"price_text": "12.50", "quantity": 2}]}
+        with self.app.app_context():
+            self.assertEqual(refund_preview(order), {
+                "shipping": "0", "lines": [{"price": "12.50", "quantity": 2}],
+            })
+            for invalid in (
+                {"shipping_fee_text": "3000", "items": []},
+                {"shipping_fee_text": None, "items": [{"price_text": "1", "quantity": 1}]},
+                {"shipping_fee_text": "0", "items": [{"price_text": "NaN", "quantity": 1}]},
+                {"shipping_fee_text": "0", "items": [{"price_text": "1", "quantity": 0}]},
+            ):
+                with self.subTest(order=invalid), self.assertLogs(self.app.logger, level="ERROR"):
+                    self.assertIsNone(refund_preview(invalid))
+
+    def test_refund_modal_is_unavailable_without_order_items(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        order = {"id": "11111111-1111-4111-8111-111111111111", "order_number": "ORDER-1",
+                 "status": "delivered", "created_at": "2026-12-29", "total_amount": 3000,
+                 "shipping_fee_text": "3000", "items": []}
+        with patch("routes.auth.get_orders", return_value=[order]), \
+             self.assertLogs(self.app.logger, level="ERROR"):
+            html = self.client.get("/mypage?tab=orders").get_data(as_text=True)
+        self.assertIn("환불 예상 금액을 확인할 수 없습니다", html)
+        self.assertNotIn('data-bs-toggle="modal"', html)
 
     def test_mypage_reports_order_query_errors(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
@@ -693,7 +729,7 @@ class AuthTestCase(unittest.TestCase):
             client.rpc.assert_called_once_with(
                 "finalize_order_refund", {"p_order_id": order_id, "p_refund_id": "refund-1"}
             )
-            self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            self.assertIn("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다".encode(), self.client.get(response.location).data)
             pending_result.return_value.data = [{"id": "refund-1"}]
             refunds.insert.reset_mock()
             client.rpc.reset_mock()
@@ -715,7 +751,7 @@ class AuthTestCase(unittest.TestCase):
             client.rpc.return_value.execute.side_effect = None
             client.rpc.return_value.execute.return_value.data = True
             response = self.post(path, retry="1")
-            self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            self.assertIn("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다".encode(), self.client.get(response.location).data)
             refunds.insert.assert_not_called()
 
     def test_refund_finalize_failure_recovers_saved_request(self):
@@ -739,12 +775,12 @@ class AuthTestCase(unittest.TestCase):
                 response = self.post(path, category="상품불량", reason="불량")
             html = self.client.get(response.location).get_data(as_text=True)
             self.assertIn("기존 신청을 다시 처리", html)
-            self.assertNotIn("환불 신청이 접수되었습니다", html)
+            self.assertNotIn("환불이 신청되었습니다", html)
             pending.return_value.data = [{"id": "refund-1"}]
             client.rpc.return_value.execute.side_effect = None
             client.rpc.return_value.execute.return_value.data = True
             response = self.post(path, retry="1")
-            self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            self.assertIn("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다".encode(), self.client.get(response.location).data)
             refunds.insert.assert_called_once()
 
     def test_mypage_reports_missing_profile_and_backend_failure(self):

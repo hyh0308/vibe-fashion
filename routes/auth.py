@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
@@ -650,13 +651,19 @@ def mypage():
     except (APIError, httpx.HTTPError, ValueError):
         current_app.logger.error("환불 내역을 조회하지 못했습니다.")
         refunds_error = True
+    pending_refunds = {refund["order_id"]: refund for refund in (refunds or [])
+                       if refund.get("status") == "requested" and refund.get("order_id")}
+    refund_previews = {}
+    if not orders_error and not refunds_error:
+        for order in orders:
+            if order["status"] == "delivered" and order["id"] not in pending_refunds:
+                refund_previews[order["id"]] = refund_preview(order)
     response = render_template(
         "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
         orders=orders, status_badges=ORDER_STATUS_BADGES, orders_error=orders_error,
         refunds=refunds, refund_status_badges=REFUND_STATUS_BADGES, refunds_error=refunds_error,
         refund_categories=REFUND_CATEGORIES,
-        pending_refunds={refund["order_id"]: refund for refund in (refunds or [])
-                         if refund.get("status") == "requested" and refund.get("order_id")},
+        pending_refunds=pending_refunds, refund_previews=refund_previews,
     )
     return response, 503 if orders_error or refunds_error else 200
 
@@ -684,9 +691,35 @@ def get_profile():
 
 def get_orders():
     return get_user_history(
-        "orders", "id,order_number,created_at,total_amount,status,"
-        "items:order_items(product_name,color,size,quantity,price)"
+        "orders", "id,order_number,created_at,total_amount,shipping_fee_text:shipping_fee::text,status,"
+        "items:order_items(product_name,color,size,quantity,price,price_text:price::text)"
     )
+
+
+def refund_preview(order):
+    try:
+        items = order["items"]
+        shipping_text = order["shipping_fee_text"]
+        if not isinstance(shipping_text, str):
+            raise ValueError("유효하지 않은 배송비")
+        shipping = Decimal(shipping_text)
+        if not isinstance(items, list) or not items or not shipping.is_finite() or shipping < 0:
+            raise ValueError("유효하지 않은 주문 정보")
+        lines = []
+        for item in items:
+            price_text = item["price_text"]
+            if not isinstance(price_text, str):
+                raise ValueError("유효하지 않은 상품 가격")
+            price = Decimal(price_text)
+            quantity = item["quantity"]
+            if (not price.is_finite() or price < 0 or not isinstance(quantity, int)
+                    or isinstance(quantity, bool) or quantity <= 0):
+                raise ValueError("유효하지 않은 주문 상품")
+            lines.append({"price": format(price, "f"), "quantity": quantity})
+        return {"lines": lines, "shipping": format(shipping, "f")}
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        current_app.logger.error("환불 예상 금액을 계산할 주문 정보를 확인하지 못했습니다.")
+        return None
 
 
 def get_refunds():
@@ -764,7 +797,7 @@ def request_refund(order_id):
         flash("처리 결과를 확인하지 못했습니다. 신청 내역 확인 후 기존 신청을 다시 처리해 주세요.", "error")
         return redirect(url_for("auth.mypage", tab="orders"))
     if result is True:
-        flash("환불 신청이 접수되었습니다. 실제 결제 취소는 이루어지지 않았습니다.", "success")
+        flash("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다. 실제 결제 취소는 이루어지지 않았습니다.", "success")
     elif result is False:
         flash("환불 신청을 처리할 수 없습니다. 주문 상태와 기존 신청을 확인해 주세요.", "error")
     else:
