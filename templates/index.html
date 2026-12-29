@@ -1,5 +1,8 @@
 {% extends "base.html" %}
+{% from "_product_price.html" import product_price with context %}
 {% block content %}
+{% set catalog_endpoint = 'shop.product_list' if all_products else 'shop.index' %}
+{% if not all_products %}
 <section class="hero-section">
   <div class="container hero-content text-center">
     <p class="hero-eyebrow mb-3">VIBE-FASHION · YOUR EVERYDAY, YOUR VIBE</p>
@@ -9,15 +12,16 @@
     <p class="hero-note small mt-4 mb-0">무료배송 · 7일 이내 교환/반품</p>
   </div>
 </section>
+{% endif %}
 
 <section class="container py-5" id="products">
   <div class="row align-items-end g-3 mb-4">
     <div class="col">
       <p class="eyebrow mb-2">THE NEW COLLECTION</p>
-      <h2 class="h2 mb-0">{% if active_category %}{{ active_category }}{% elif query %}검색 결과{% else %}지금 가장 사랑받는 아이템{% endif %}</h2>
+      <h2 class="h2 mb-0">{% if active_category %}{{ active_category }}{% elif query %}검색 결과{% elif all_products %}전체 상품{% else %}지금 가장 사랑받는 아이템{% endif %}</h2>
     </div>
     <div class="col-12 col-md-auto">
-      <form class="input-group" action="{{ url_for('shop.index') }}" method="get">
+      <form class="input-group" action="{{ url_for(catalog_endpoint) }}" method="get">
         {% if active_category %}<input type="hidden" name="category" value="{{ active_category }}">{% endif %}
         <label class="visually-hidden" for="search">상품 검색</label>
         <input class="form-control" id="search" type="search" name="q" value="{{ query }}" placeholder="상품 검색">
@@ -27,9 +31,9 @@
   </div>
 
   <div class="d-flex flex-wrap gap-2 mb-4">
-    <a class="btn btn-sm {{ 'btn-dark' if not active_category else 'btn-outline-dark' }}" href="{{ url_for('shop.index', q=query) }}">전체</a>
+    <a class="btn btn-sm {{ 'btn-dark' if not active_category else 'btn-outline-dark' }}" href="{{ url_for(catalog_endpoint, q=query) }}">전체</a>
     {% for category in categories %}
-      <a class="btn btn-sm {{ 'btn-dark' if category == active_category else 'btn-outline-dark' }}" href="{{ url_for('shop.index', category=category, q=query) }}">{{ category }}</a>
+      <a class="btn btn-sm {{ 'btn-dark' if category == active_category else 'btn-outline-dark' }}" href="{{ url_for(catalog_endpoint, category=category, q=query) }}">{{ category }}</a>
     {% endfor %}
   </div>
 
@@ -39,13 +43,15 @@
         <div class="col">
           <article class="card product-card h-100 border-0">
             <div class="product-image-wrap position-relative">
-              <img class="card-img-top product-image" src="{{ product.thumbnail_url }}" alt="{{ product.name }}" loading="lazy">
+              <a href="{{ url_for('shop.product_detail', product_id=product.id) }}">
+                <img class="card-img-top product-image" src="{{ product.thumbnail_url }}" alt="{{ product.name }}" loading="lazy">
+              </a>
             </div>
             <div class="card-body px-0">
               <p class="small text-secondary mb-1">{{ product.category }}</p>
               <div class="d-flex justify-content-between align-items-start gap-2">
-                <h3 class="h6 mb-0">{{ product.name }}</h3>
-                <strong class="product-price text-nowrap">{{ product.price }}</strong>
+                <h3 class="h6 mb-0"><a class="text-reset text-decoration-none" href="{{ url_for('shop.product_detail', product_id=product.id) }}">{{ product.name }}</a></h3>
+                {{ product_price(product) }}
               </div>
               {% if product.options %}
                 <form action="{{ url_for('shop.add_to_cart', product_id=product.id) }}" method="post" class="mt-3">
@@ -70,8 +76,11 @@
   {% else %}
     <div class="text-center py-5">
       <p class="h5">찾으시는 상품이 없어요.</p>
-      <a href="{{ url_for('shop.index') }}">전체 상품 보기</a>
+      <a href="{{ url_for('shop.product_list') }}">전체 상품 보기</a>
     </div>
+  {% endif %}
+  {% if not all_products %}
+    <div class="text-center mt-4"><a class="btn btn-outline-dark" href="{{ url_for('shop.product_list') }}">전체 상품 보기</a></div>
   {% endif %}
 </section>
 {% endblock %}

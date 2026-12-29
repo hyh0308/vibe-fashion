@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 
 from app import create_app
+from routes.shop import get_cart_items
 
 
 class StoreTestCase(unittest.TestCase):
@@ -120,6 +121,130 @@ class StoreTestCase(unittest.TestCase):
         self.assertNotIn(b'class="card product-card h-100 border-0"', response.data)
         self.assertIn("찾으시는 상품이 없어요.".encode(), response.data)
 
+    def test_all_products_shows_regular_sale_and_zero_prices(self):
+        query = self.supabase_client.table.return_value.select.return_value.eq.return_value.order.return_value.range.return_value.execute
+        query.return_value.data = [
+            {"id": "98a7f391-5080-4e96-96aa-aa9237207d7d", "name": "할인 상품",
+             "price": 10000, "sale_price": 0, "thumbnail_url": "", "category": None, "options": []},
+            {"id": "96516bfd-663e-4df8-af73-d25240283dbe", "name": "정가 상품",
+             "price": 5000, "sale_price": None, "thumbnail_url": "", "category": None, "options": []},
+        ]
+        response = self.client.get("/products")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("10,000원", html)
+        self.assertIn(">0원</strong>", html)
+        self.assertIn("5,000원", html)
+        self.assertIn('/products/98a7f391-5080-4e96-96aa-aa9237207d7d', html)
+        self.assertIn('<del>10,000원</del>', html)
+        self.supabase_client.table.return_value.select.return_value.eq.assert_called_once_with("is_active", True)
+
+    def test_all_products_fetches_additional_pages(self):
+        query = self.supabase_client.table.return_value.select.return_value.eq.return_value.order.return_value.range
+        item = {"id": "98a7f391-5080-4e96-96aa-aa9237207d7d", "name": "상품",
+                "price": 10000, "sale_price": None, "thumbnail_url": "", "category": None, "options": []}
+        query.return_value.execute.side_effect = [
+            MagicMock(data=[item] * 500),
+            MagicMock(data=[{**item, "name": "마지막 상품"}]),
+        ]
+        response = self.client.get("/products?q=마지막")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("마지막 상품".encode(), response.data)
+        self.assertEqual([call.args for call in query.call_args_list], [(0, 499), (500, 999)])
+
+    def test_product_detail_uses_active_product_and_distinct_color_view(self):
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        products, colors = MagicMock(), MagicMock()
+        self.supabase_client.table.side_effect = lambda name: {"products": products, "product_colors": colors}[name]
+        products.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [{
+            "id": product_id, "name": "티셔츠", "price": 10000, "sale_price": 0, "thumbnail_url": "",
+        }]
+        colors.select.return_value.eq.return_value.order.return_value.execute.return_value.data = [
+            {"color": "블랙"}, {"color": "화이트"},
+        ]
+        response = self.client.get(f"/products/{product_id}")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for text in ("티셔츠", "10,000원", "0원", "블랙", "화이트", "장바구니 담기"):
+            self.assertIn(text, html)
+        self.assertIn(">0원</strong>", html)
+        self.assertIn(f'data-options-url="/api/products/{product_id}/sizes"', html)
+        colors.select.return_value.eq.assert_called_once_with("product_id", product_id)
+        products.select.return_value.eq.return_value.eq.assert_called_once_with("is_active", True)
+
+    def test_options_are_scoped_by_active_product_and_selected_color(self):
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        products, options = MagicMock(), MagicMock()
+        self.supabase_client.table.side_effect = lambda name: {"products": products, "product_options": options}[name]
+        product_query = products.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        product_query.return_value.data = [{"id": product_id, "price": 10000, "sale_price": 0}]
+        records = [{"id": "option-1", "size": "S", "stock": 0, "additional_price": 0},
+                   {"id": "option-2", "size": "M", "stock": 3, "additional_price": 500}]
+        query = options.select.return_value.eq.return_value.eq.return_value.order.return_value.execute
+        query.return_value.data = records
+        response = self.client.get(f"/api/products/{product_id}/sizes", query_string={"color": " 블랙 "})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), [
+            {**records[0], "unit_price": "0"},
+            {**records[1], "unit_price": "500"},
+        ])
+        options.select.return_value.eq.assert_called_once_with("product_id", product_id)
+        options.select.return_value.eq.return_value.eq.assert_called_once_with("color", " 블랙 ")
+        self.assertEqual(self.client.get(f"/api/products/{product_id}/sizes").status_code, 400)
+        self.assertEqual(
+            self.client.get(f"/products/{product_id}/options", query_string={"color": "블랙"}).status_code,
+            200,
+        )
+        product_query.return_value.data = []
+        self.assertEqual(self.client.get(f"/products/{product_id}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/products/{product_id}/sizes?color=black").status_code, 404)
+
+    def test_sizes_calculates_unit_price_from_regular_or_sale_price(self):
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        products, options = MagicMock(), MagicMock()
+        self.supabase_client.table.side_effect = lambda name: {"products": products, "product_options": options}[name]
+        product_query = products.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        query = options.select.return_value.eq.return_value.eq.return_value.order.return_value.execute
+        query.return_value.data = [{"id": "option-1", "size": "M", "stock": 3, "additional_price": "0.2"}]
+        for sale_price, expected in ((None, "0.3"), (0, "0.2"), ("1.5", "1.7")):
+            with self.subTest(sale_price=sale_price):
+                product_query.return_value.data = [{"id": product_id, "price": "0.1", "sale_price": sale_price}]
+                response = self.client.get(f"/api/products/{product_id}/sizes?color=black")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()[0]["unit_price"], expected)
+        query.return_value.data = []
+        self.assertEqual(self.client.get(f"/api/products/{product_id}/sizes?color=black").get_json(), [])
+
+    def test_sizes_reports_database_failure(self):
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        self.supabase_client.table.side_effect = httpx.ConnectError("offline")
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get(f"/api/products/{product_id}/sizes?color=black")
+        self.assertEqual(response.status_code, 503)
+
+    def test_cart_price_includes_option_price_when_sale_price_is_zero(self):
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": "cart-1", "quantity": 2,
+            "product": {"name": "상품", "price": 10000, "sale_price": 0,
+                        "thumbnail_url": "", "category": None},
+            "option": {"color": "블랙", "size": "M", "stock": 3, "additional_price": 500},
+        }]
+        with self.app.test_request_context("/cart"):
+            from flask import session
+            session["user_id"] = "user-1"
+            with patch("routes.shop.user_supabase_client", return_value=user_client):
+                items = get_cart_items()
+        self.assertEqual(items[0]["price"], 500)
+        self.assertEqual(items[0]["subtotal"], 1000)
+
+    def test_product_detail_reports_database_failure(self):
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        self.supabase_client.table.side_effect = httpx.ConnectError("offline")
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get(f"/products/{product_id}")
+        self.assertEqual(response.status_code, 503)
+
     def test_cart_requires_csrf_token(self):
         response = self.client.post("/cart/add/1")
 
@@ -153,6 +278,39 @@ class StoreTestCase(unittest.TestCase):
             "profile_id": "user-1", "product_id": product_id,
             "option_id": option_id, "quantity": 1,
         })
+
+    def test_add_to_cart_checks_requested_and_existing_quantities_against_stock(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        options.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"stock": 4}]
+        cart_query = carts.select.return_value.eq.return_value.eq.return_value.execute
+        cart_query.return_value.data = []
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        option_id = "11111111-1111-1111-1111-111111111111"
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            data = {"csrf_token": token, "option_id": option_id, "quantity": "3", "source": "detail"}
+            response = self.client.post(f"/cart/add/{product_id}", data=data)
+            self.assertEqual(response.location, f"/products/{product_id}")
+            self.assertEqual(carts.insert.call_args.args[0]["quantity"], 3)
+            carts.insert.reset_mock()
+            self.client.post(f"/cart/add/{product_id}", data={**data, "quantity": "5"})
+            carts.insert.assert_not_called()
+            cart_query.return_value.data = [{"id": "cart-1", "quantity": 2}]
+            self.client.post(f"/cart/add/{product_id}", data=data)
+            carts.update.assert_not_called()
+            carts.insert.assert_not_called()
+            carts.update.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"id": "cart-1"}]
+            self.client.post(f"/cart/add/{product_id}", data={**data, "quantity": "2"})
+            carts.update.assert_called_once_with({"quantity": 4})
+            for value in ("0", "11", "-1", "1.5"):
+                self.assertEqual(self.client.post(
+                    f"/cart/add/{product_id}", data={**data, "quantity": value}
+                ).status_code, 400)
 
     def test_checkout_uses_user_client_and_atomic_checkout_rpc(self):
         token = self.csrf_token()

@@ -25,10 +25,10 @@
       </button>
       <div class="collapse navbar-collapse" id="mainNavbar">
         <div class="navbar-nav mx-auto">
-          <a class="nav-link" href="{{ url_for('shop.index') }}">전체 상품</a>
-          <a class="nav-link" href="{{ url_for('shop.index', category='상의') }}">상의</a>
-          <a class="nav-link" href="{{ url_for('shop.index', category='하의') }}">하의</a>
-          <a class="nav-link" href="{{ url_for('shop.index', category='아우터') }}">아우터</a>
+          <a class="nav-link" href="{{ url_for('shop.product_list') }}">전체 상품</a>
+          <a class="nav-link" href="{{ url_for('shop.product_list', category='상의') }}">상의</a>
+          <a class="nav-link" href="{{ url_for('shop.product_list', category='하의') }}">하의</a>
+          <a class="nav-link" href="{{ url_for('shop.product_list', category='아우터') }}">아우터</a>
         </div>
         <a class="nav-link me-3" href="{{ url_for('auth.mypage') if session.get('user_id') else url_for('auth.login') }}">{{ '마이페이지' if session.get('user_id') else '로그인' }}</a>
         <a class="btn btn-outline-dark btn-sm" href="{{ url_for('shop.view_cart') }}">

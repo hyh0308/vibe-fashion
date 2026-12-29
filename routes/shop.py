@@ -1,6 +1,7 @@
 import hmac
 import secrets
 import sqlite3
+from decimal import Decimal
 from uuid import UUID
 
 import httpx
@@ -10,6 +11,7 @@ from flask import (
     current_app,
     flash,
     g,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -110,9 +112,18 @@ def add_template_helpers():
 @shop.get("/")
 def index():
     """상품을 검색하고 카테고리별로 보여 줍니다."""
+    return render_catalog(get_featured_products())
+
+
+@shop.get("/products")
+def product_list():
+    """활성 상품 전체를 검색하고 카테고리별로 보여 줍니다."""
+    return render_catalog(get_catalog_products(), all_products=True)
+
+
+def render_catalog(products, all_products=False):
     category = request.args.get("category", "")
     query = request.args.get("q", "").strip()
-    products = get_featured_products()
     categories = sorted(
         {item["category"] for item in products if item["category"]}
     )
@@ -133,16 +144,85 @@ def index():
         categories=categories,
         active_category=category,
         query=query,
+        all_products=all_products,
     )
+
+
+def public_supabase_client():
+    url = current_app.config["SUPABASE_URL"]
+    key = current_app.config["SUPABASE_PUBLISHABLE_KEY"]
+    if not url or not key:
+        raise RuntimeError("Supabase URL 또는 publishable key가 설정되지 않았습니다.")
+    return create_client(url, key)
+
+
+def active_product(client, product_id):
+    rows = client.table("products").select(
+        "id,name,price,sale_price,thumbnail_url"
+    ).eq("id", str(product_id)).eq("is_active", True).limit(1).execute().data
+    if not rows:
+        abort(404)
+    return rows[0]
+
+
+@shop.get("/products/<uuid:product_id>")
+def product_detail(product_id):
+    try:
+        client = public_supabase_client()
+        product = active_product(client, product_id)
+        colors = client.table("product_colors").select("color").eq(
+            "product_id", str(product_id)
+        ).order("color").execute().data
+    except (APIError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("상품 정보를 조회하지 못했습니다.")
+        abort(503, description="상품 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    return render_template("product_detail.html", product=product, colors=colors)
+
+
+@shop.get("/products/<uuid:product_id>/options")
+@shop.get("/api/products/<uuid:product_id>/sizes")
+def product_options(product_id):
+    color = request.args.get("color", "")
+    if not color.strip():
+        abort(400, description="색상을 선택해 주세요.")
+    try:
+        client = public_supabase_client()
+        product = active_product(client, product_id)
+        options = client.table("product_options").select(
+            "id,size,stock,additional_price"
+        ).eq("product_id", str(product_id)).eq("color", color).order("size").execute().data
+    except (APIError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("상품 옵션을 조회하지 못했습니다.")
+        abort(503, description="상품 옵션을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    base_price = product["sale_price"] if product["sale_price"] is not None else product["price"]
+    return jsonify([
+        {
+            **option,
+            "unit_price": format(
+                Decimal(str(base_price)) + Decimal(str(option["additional_price"])), "f"
+            ),
+        }
+        for option in options
+    ])
 
 
 @shop.post("/cart/add/<uuid:product_id>")
 @login_required
 def add_to_cart(product_id):
+    destination = (
+        url_for("shop.product_detail", product_id=product_id)
+        if request.form.get("source") == "detail" else url_for("shop.index")
+    )
     try:
         option_id = str(UUID(request.form.get("option_id", "")))
-    except ValueError:
+    except (ValueError, TypeError):
         abort(400, description="상품 옵션을 선택해 주세요.")
+    try:
+        requested_quantity = int(request.form.get("quantity", "1"))
+    except (ValueError, TypeError):
+        abort(400, description="수량을 확인해 주세요.")
+    if not 1 <= requested_quantity <= 10:
+        abort(400, description="수량은 1개부터 10개까지 선택해 주세요.")
     try:
         client = user_supabase_client()
         options = client.table("product_options").select("id,stock").eq(
@@ -150,15 +230,15 @@ def add_to_cart(product_id):
         ).eq("product_id", str(product_id)).execute().data
         if not options or options[0]["stock"] < 1:
             flash("선택한 상품의 재고가 부족해요.", "error")
-            return redirect(url_for("shop.index"))
+            return redirect(destination)
         user_id = session["user_id"]
         rows = client.table("carts").select("id,quantity").eq(
             "profile_id", user_id
         ).eq("option_id", option_id).execute().data
-        quantity = (rows[0]["quantity"] if rows else 0) + 1
+        quantity = (rows[0]["quantity"] if rows else 0) + requested_quantity
         if quantity > min(options[0]["stock"], 99):
             flash("선택한 상품의 재고가 부족해요.", "error")
-            return redirect(url_for("shop.index"))
+            return redirect(destination)
         if rows:
             changed = client.table("carts").update({"quantity": quantity}).eq(
                 "id", rows[0]["id"]
@@ -168,14 +248,14 @@ def add_to_cart(product_id):
         else:
             client.table("carts").insert({
                 "profile_id": user_id, "product_id": str(product_id),
-                "option_id": option_id, "quantity": 1,
+                "option_id": option_id, "quantity": requested_quantity,
             }).execute()
     except (APIError, httpx.HTTPError, RuntimeError):
         current_app.logger.error("장바구니에 상품을 추가하지 못했습니다.")
         flash("장바구니를 변경하지 못했습니다. 다시 시도해 주세요.", "error")
-        return redirect(url_for("shop.index"))
+        return redirect(destination)
     flash("상품을 장바구니에 담았어요.", "success")
-    return redirect(url_for("shop.index"))
+    return redirect(destination)
 
 
 @shop.get("/cart")
@@ -406,6 +486,41 @@ def get_products():
     return [{**product, "stock": stocks[product["id"]]} for product in PRODUCTS]
 
 
+def catalog_items(rows):
+    return [
+        {
+            **product,
+            "category": (product.get("category") or {}).get("name", ""),
+            "options": [option for option in product["options"] if option["stock"] > 0],
+        }
+        for product in rows
+    ]
+
+
+def get_catalog_products():
+    """활성 상품을 페이지 단위로 모두 읽어 옵니다."""
+    try:
+        client = public_supabase_client()
+        products = []
+        page_size = 500
+        offset = 0
+        while True:
+            rows = client.table("products").select(
+                "id,name,price,sale_price,thumbnail_url,category:categories(name),"
+                "options:product_options(id,color,size,additional_price,stock)"
+            ).eq("is_active", True).order("id").range(
+                offset, offset + page_size - 1
+            ).execute().data
+            products.extend(rows)
+            if len(rows) < page_size:
+                break
+            offset += page_size
+        return catalog_items(products)
+    except (APIError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("전체 상품을 조회하지 못했습니다.")
+        abort(503, description="상품 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+
+
 def get_featured_products():
     """활성화된 추천 상품을 Supabase에서 읽어 홈 카드용으로 반환합니다."""
     try:
@@ -427,21 +542,7 @@ def get_featured_products():
             .execute()
         )
 
-        products = []
-        for product in response.data or []:
-            category = product.get("category") or {}
-            price = product["sale_price"]
-            if price is None:
-                price = product["price"]
-            products.append(
-                {
-                    **product,
-                    "category": category.get("name", ""),
-                    "price": f"{price:,}원",
-                    "options": [option for option in product["options"] if option["stock"] > 0],
-                }
-            )
-        return products
+        return catalog_items(response.data or [])
     except Exception:
         current_app.logger.exception("Supabase 추천 상품 조회에 실패했습니다.")
         return []

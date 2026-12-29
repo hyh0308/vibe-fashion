@@ -1,0 +1,10 @@
+{% macro product_price(product) %}
+<div class="text-end">
+  {% if product.sale_price is not none %}
+    <div class="small text-secondary"><span class="visually-hidden">정가 </span><del>{{ format_price(product.price) }}원</del></div>
+    <strong class="product-price text-nowrap"><span class="visually-hidden">할인가 </span>{{ format_price(product.sale_price) }}원</strong>
+  {% else %}
+    <strong class="product-price text-nowrap"><span class="visually-hidden">판매가 </span>{{ format_price(product.price) }}원</strong>
+  {% endif %}
+</div>
+{% endmacro %}
