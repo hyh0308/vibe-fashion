@@ -632,27 +632,22 @@ def checkout():
 @login_required
 def order_complete(reference):
     """주문 번호로 완료 화면을 보여 줍니다."""
-    try:
-        rows = user_supabase_client().table("orders").select(
-            "order_number,recipient_name,total_amount,created_at"
-        ).eq("order_number", reference).eq("profile_id", session["user_id"]).eq(
-            "status", "paid"
-        ).limit(1).execute().data
-    except (APIError, httpx.HTTPError):
-        current_app.logger.error("주문을 조회하지 못했습니다.")
-        abort(503, description="주문을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")
-    if not rows:
-        abort(404)
-    return render_template("order_complete.html", order=rows[0])
+    return render_completed_order("order_number", reference)
 
 
 @shop.get("/order/complete/<uuid:order_id>")
 @login_required
 def order_complete_by_id(order_id):
+    return render_completed_order("id", str(order_id))
+
+
+def render_completed_order(field, value):
     try:
         rows = user_supabase_client().table("orders").select(
-            "order_number,recipient_name,total_amount,created_at"
-        ).eq("id", str(order_id)).eq("profile_id", session["user_id"]).eq(
+            "order_number,recipient_name,recipient_phone,shipping_address,"
+            "total_amount,shipping_fee,created_at,"
+            "items:order_items(product_name,color,size,quantity,price)"
+        ).eq(field, value).eq("profile_id", session["user_id"]).eq(
             "status", "paid"
         ).limit(1).execute().data
     except (APIError, httpx.HTTPError):
@@ -660,6 +655,9 @@ def order_complete_by_id(order_id):
         abort(503, description="주문을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")
     if not rows:
         abort(404)
+    if not rows[0].get("items"):
+        current_app.logger.error("완료된 주문의 상품 정보를 조회하지 못했습니다.")
+        abort(503, description="주문 상품을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
     return render_template("order_complete.html", order=rows[0])
 
 

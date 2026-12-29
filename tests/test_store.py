@@ -925,6 +925,47 @@ class StoreTestCase(unittest.TestCase):
         query.eq.assert_called_once_with("profile_id", "user-1")
         query.eq.return_value.eq.assert_called_once_with("status", "paid")
 
+    def test_completed_order_shows_snapshot_delivery_and_navigation(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        orders = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        orders.return_value.data = [{
+            "order_number": "ORDER-123", "recipient_name": "홍길동", "recipient_phone": "010-1234-5678",
+            "shipping_address": "서울시 마포구", "total_amount": 43000, "shipping_fee": 3000,
+            "created_at": "2026-12-29", "items": [
+                {"product_name": "티셔츠", "color": "블랙", "size": "M", "quantity": 2, "price": 20000},
+                {"product_name": "사은품", "color": "화이트", "size": "S", "quantity": 1, "price": 0},
+            ],
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            for path in (f"/order/complete/{order_id}", "/order/ORDER-123"):
+                page = self.client.get(path)
+                self.assertEqual(page.status_code, 200)
+                html = page.get_data(as_text=True)
+                for text in ("ORDER-123", "홍길동", "010-1234-5678", "서울시 마포구", "티셔츠",
+                             "블랙 / M", "40,000원", "사은품", "0원", "3,000원", "43,000원"):
+                    self.assertIn(text, html)
+                self.assertIn('href="/mypage">마이페이지로</a>', html)
+                self.assertIn('href="/">쇼핑 계속하기</a>', html)
+
+    def test_completed_order_requires_login_and_reports_missing_items(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        self.assertIn("/auth/login", self.client.get(f"/order/complete/{order_id}").location)
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        result.return_value.data = [{"items": []}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             self.assertLogs(self.app.logger, level="ERROR"):
+            self.assertEqual(self.client.get(f"/order/complete/{order_id}").status_code, 503)
+
     def test_existing_database_gets_order_reference_migration(self):
         legacy_database = Path(self.temp_dir.name) / "legacy.sqlite"
         connection = sqlite3.connect(legacy_database)
