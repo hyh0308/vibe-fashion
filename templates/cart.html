@@ -8,10 +8,10 @@
   {% if items %}
     <div id="cart-content" class="row g-4 align-items-start" data-shipping-fee="{{ shipping_fee(0) }}" data-free-shipping-threshold="{{ free_shipping_threshold }}">
       <div class="col-lg-8">
-        <form action="{{ url_for('shop.update_cart') }}" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <noscript><div class="alert alert-warning">수량 변경에는 JavaScript가 필요합니다.</div></noscript>
           {% for item in items %}
-            <article class="cart-item row align-items-center g-3 py-3 border-top" data-subtotal="{{ item.subtotal }}" data-quantity="{{ item.quantity }}">
+            <article class="cart-item row align-items-center g-3 py-3 border-top" data-subtotal="{{ item.subtotal }}" data-quantity="{{ item.quantity }}" data-stock="{{ item.stock }}" data-unavailable="{{ 'true' if item.unavailable else 'false' }}" data-update-url="{{ url_for('shop.update_cart_item_api', cart_id=item.id) }}">
               <div class="col-3 col-md-2">
                 {% if item.image %}<img class="img-fluid rounded" src="{{ item.image }}" alt="{{ item.name }}">{% endif %}
               </div>
@@ -22,24 +22,27 @@
                   <p class="text-danger small">주문하려면 삭제해 주세요.</p>
                 {% else %}
                   <p class="small text-secondary">{{ item.color }} / {{ item.size }}</p>
-                  <strong>{{ format_price(item.price) }}원</strong>
+                  <strong class="cart-unit-price">{{ format_price(item.price) }}원</strong>
+                  <span class="badge text-bg-secondary ms-2 cart-sold-out {% if item.stock != 0 %}d-none{% endif %}">품절됨</span>
                 {% endif %}
               </div>
               <div class="col-6 col-md-2">
-                <label class="form-label small mb-1" for="quantity-{{ item.id }}">수량</label>
-                <input type="hidden" name="product_id" value="{{ item.id }}">
-                <input class="form-control form-control-sm" id="quantity-{{ item.id }}" name="quantity_{{ item.id }}" type="number" min="0" max="{{ item.stock }}" value="{{ 0 if item.unavailable else item.quantity }}">
+                <span class="form-label small mb-1 d-block">수량</span>
+                <div class="btn-group btn-group-sm" role="group" aria-label="{{ item.name }} 수량">
+                  <button type="button" class="btn btn-outline-secondary cart-decrease" aria-label="{{ item.name }} 수량 줄이기" {% if item.unavailable or item.stock == 0 or item.quantity <= 1 %}disabled{% endif %}>−</button>
+                  <span class="btn btn-outline-secondary cart-quantity" aria-live="polite">{{ item.quantity }}</span>
+                  <button type="button" class="btn btn-outline-secondary cart-increase" aria-label="{{ item.name }} 수량 늘리기" {% if item.unavailable or item.stock == 0 or item.quantity >= [item.stock, 99]|min %}disabled{% endif %}>+</button>
+                </div>
               </div>
               <div class="col-6 col-md-3 text-end">
-                {% if not item.unavailable %}<strong>{{ format_price(item.subtotal) }}원</strong>{% endif %}
+                {% if not item.unavailable %}<strong class="cart-item-subtotal">{{ format_price(item.subtotal) }}원</strong>{% endif %}
               </div>
               <div class="col-md-1 text-end">
                 <button class="btn btn-sm btn-outline-secondary cart-remove" type="submit" form="remove-{{ item.id }}" data-delete-url="{{ url_for('shop.delete_cart_item_api', cart_id=item.id) }}" aria-label="{{ item.name }} 삭제">삭제</button>
               </div>
+              <div class="col-12 cart-item-error text-danger small" role="alert" hidden></div>
             </article>
           {% endfor %}
-          <button class="btn btn-outline-dark btn-sm mt-3" type="submit">수량 변경 적용</button>
-        </form>
 
         {% for item in items %}
           <form id="remove-{{ item.id }}" action="{{ url_for('shop.remove_from_cart', cart_id=item.id) }}" method="post">
@@ -56,7 +59,11 @@
             <p class="d-flex justify-content-between"><span>배송비</span><span id="cart-shipping">{% if shipping_fee(total) == 0 %}무료{% else %}{{ format_price(shipping_fee(total)) }}원{% endif %}</span></p>
             <hr>
             <p class="d-flex justify-content-between fw-semibold"><span>결제 예정 금액</span><span id="cart-total">{{ format_price(total + shipping_fee(total)) }}원</span></p>
-            <a class="btn btn-dark w-100 mt-2" href="{{ url_for('shop.checkout') }}">주문하기</a>
+            {% set blocked = items|selectattr('unavailable', 'defined')|selectattr('unavailable')|list or items|selectattr('stock', 'equalto', 0)|list %}
+            <form action="{{ url_for('shop.checkout') }}" method="get">
+              <button id="cart-checkout" class="btn btn-dark w-100 mt-2" type="submit" {% if blocked %}disabled{% endif %}>주문하기</button>
+            </form>
+            <p id="cart-checkout-warning" class="text-danger small mt-2 mb-0" {% if not blocked %}hidden{% endif %}>품절 또는 판매 중지 상품을 삭제한 후 주문해 주세요.</p>
             <a class="btn btn-link link-dark w-100 mt-2" href="{{ url_for('shop.index') }}">쇼핑 계속하기</a>
           </div>
         </div>

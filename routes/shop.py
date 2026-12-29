@@ -378,7 +378,7 @@ def update_cart_item_api(cart_id):
             return jsonify(success=False, message="판매 중지 상품은 수량을 변경할 수 없습니다."), 409
         stock = option["stock"]
         if quantity > stock:
-            return jsonify(success=False, message=f"재고가 부족합니다(현재 {stock}개)"), 409
+            return jsonify(success=False, message=f"재고가 부족합니다(현재 {stock}개)", stock=stock), 409
         if quantity > 99:
             return jsonify(success=False, message="한 옵션은 장바구니에 최대 99개까지 담을 수 있습니다."), 400
         price = product["sale_price"] if product["sale_price"] is not None else product["price"]
@@ -468,6 +468,7 @@ def delete_cart_item_api(cart_id):
 
 
 @shop.route("/checkout", methods=["GET", "POST"])
+@shop.route("/order/checkout", methods=["GET", "POST"])
 @login_required
 def checkout():
     """배송 정보를 받아 재고를 확인하고 주문을 저장합니다."""
@@ -477,6 +478,9 @@ def checkout():
         return redirect(url_for("shop.view_cart"))
     if any(item.get("unavailable") for item in items):
         flash("판매가 중지된 상품을 장바구니에서 삭제해 주세요.", "error")
+        return redirect(url_for("shop.view_cart"))
+    if any(item["stock"] == 0 for item in items):
+        flash("품절된 상품을 삭제한 후 주문해 주세요.", "error")
         return redirect(url_for("shop.view_cart"))
 
     subtotal = sum(item["subtotal"] for item in items)

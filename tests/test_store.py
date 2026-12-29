@@ -238,6 +238,42 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(items[0]["price"], 500)
         self.assertEqual(items[0]["subtotal"], 1000)
 
+    def test_cart_shows_sold_out_item_and_disables_checkout(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        carts = user_client.table.return_value
+        carts.select.return_value.execute.return_value.data = [{"quantity": 2}]
+        carts.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": "11111111-1111-1111-1111-111111111111", "quantity": 2,
+            "product": {"name": "품절 상품", "price": 30000, "sale_price": 25000,
+                        "thumbnail_url": "", "category": {"name": "상의"}},
+            "option": {"color": "블랙", "size": "M", "stock": 0, "additional_price": 0},
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            page = self.client.get("/cart").get_data(as_text=True)
+            self.assertIn("품절됨", page)
+            self.assertIn("블랙 / M", page)
+            self.assertIn("25,000원", page)
+            self.assertIn("50,000원", page)
+            self.assertIn('id="cart-shipping">무료', page)
+            self.assertIn('aria-label="품절 상품 수량 줄이기" disabled', page)
+            self.assertIn('aria-label="품절 상품 수량 늘리기" disabled', page)
+            self.assertRegex(page, r'id="cart-checkout"[^>]*disabled')
+            self.assertIn('action="/order/checkout"', page)
+            self.assertEqual(self.client.get("/order/checkout").location, "/cart")
+            self.assertEqual(self.client.post("/order/checkout", data={
+                "csrf_token": token, "name": "홍길동", "phone": "123", "address": "서울",
+            }).location, "/cart")
+            user_client.rpc.assert_not_called()
+        self.assertIn("product:products!carts_product_id_fkey",
+                      str(carts.select.call_args_list))
+        self.assertIn("option:product_options!cart_option_product_fk",
+                      str(carts.select.call_args_list))
+
     def test_product_detail_reports_database_failure(self):
         product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
         self.supabase_client.table.side_effect = httpx.ConnectError("offline")
@@ -482,6 +518,7 @@ class StoreTestCase(unittest.TestCase):
             response = self.client.patch(path, json={"quantity": 3}, headers=headers)
             self.assertEqual(response.status_code, 409)
             self.assertEqual(response.get_json()["message"], "재고가 부족합니다(현재 2개)")
+            self.assertEqual(response.get_json()["stock"], 2)
             selected.return_value.data[0]["option"]["stock"] = 100
             self.assertEqual(self.client.patch(path, json={"quantity": 100}, headers=headers).status_code, 400)
             selected.return_value.data[0]["product"] = None
@@ -622,7 +659,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
         user_client.rpc.return_value.execute.return_value.data = "order-123"
-        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000}]
+        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000, "stock": 2}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items):
@@ -644,7 +681,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
         user_client.rpc.return_value.execute.side_effect = httpx.ConnectError("offline")
-        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000}]
+        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000, "stock": 2}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items) as cart_items:
