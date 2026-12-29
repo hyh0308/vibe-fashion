@@ -167,9 +167,9 @@ def process_test_payment(user_client, service_factory, order_id, user_id, memo, 
             ).eq("option_id", item["option_id"]).eq("quantity", item["quantity"]).execute().data
             _one(deleted, item["cart_id"])
 
-        completion = {"status": "unpaid"} if unpaid_order else {
-            "status": "paid", "paid_at": datetime.now(timezone.utc).isoformat(),
-        }
+        completion = {"status": "paid"}
+        if not unpaid_order:
+            completion["paid_at"] = datetime.now(timezone.utc).isoformat()
         paid = service.table("orders").update(completion).eq(
             "id", order_id
         ).eq("profile_id", user_id).eq("status", "pending").eq(

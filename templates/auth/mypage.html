@@ -72,6 +72,7 @@
     {% elif not orders %}
       <p>아직 주문 내역이 없습니다.</p>
     {% else %}
+      <p class="small text-secondary">현재 결제는 모의 결제이며 실제 결제는 이루어지지 않습니다.</p>
       {% for order in orders %}
         <article class="border rounded p-3 mb-3">
           <div class="d-flex justify-content-between gap-2 flex-wrap mb-2">

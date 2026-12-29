@@ -28,7 +28,7 @@
             <textarea class="form-control" id="memo" name="memo" rows="2" maxlength="500">{{ request.form.get('memo', '') }}</textarea>
           </div>
           {% if unpaid_order %}
-            <p class="alert alert-warning">결제 없이 주문이 접수됩니다. 실제 결제는 이루어지지 않으며 상품 재고와 장바구니가 변경됩니다.</p>
+            <p class="alert alert-warning">모의 결제로 주문이 완료 처리됩니다. 실제 결제는 이루어지지 않으며 상품 재고와 장바구니가 변경됩니다.</p>
           {% elif payment_enabled %}
             <p class="small text-secondary">테스트 전용 더미 결제이며 실제 결제는 이루어지지 않습니다.</p>
           {% endif %}

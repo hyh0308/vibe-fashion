@@ -891,7 +891,7 @@ class StoreTestCase(unittest.TestCase):
             self.assertNotIn("운영 주문 서버 키가 설정되지 않았습니다.", page)
             self.assertNotIn("secret-not-for-page", page)
 
-    def test_checkout_is_clearly_unpaid_and_uses_unpaid_completion(self):
+    def test_checkout_identifies_production_payment_as_simulated(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
             store_session["user_id"] = "user-1"
@@ -913,6 +913,7 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.process_test_payment") as payment:
             page = self.client.get("/order/checkout").get_data(as_text=True)
             self.assertIn("주문 접수하기", page)
+            self.assertIn("모의 결제", page)
             self.assertIn("실제 결제는 이루어지지 않으며", page)
             response = self.client.post("/order/checkout", data={
                 "csrf_token": token, "name": "홍길동",
@@ -1035,6 +1036,7 @@ class StoreTestCase(unittest.TestCase):
                     self.assertIn(text, html)
                 self.assertIn('href="/mypage">마이페이지로</a>', html)
                 self.assertIn('href="/">쇼핑 계속하기</a>', html)
+                self.assertIn("실제 결제는 이루어지지 않았습니다", html)
             orders.return_value.data[0]["status"] = "unpaid"
             html = self.client.get(f"/order/complete/{order_id}").get_data(as_text=True)
             self.assertIn("주문이 접수됐어요", html)

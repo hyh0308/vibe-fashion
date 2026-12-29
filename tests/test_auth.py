@@ -521,6 +521,7 @@ class AuthTestCase(unittest.TestCase):
             response = self.client.get("/mypage?tab=orders")
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
+        self.assertIn("현재 결제는 모의 결제이며 실제 결제는 이루어지지 않습니다.", html)
         for label, color in statuses.values():
             self.assertIn(f'<span class="badge text-bg-{color}">{label}</span>', html)
         for text in ("ORDER-0", "ORDER-8", "2026-12-29T10:00:00Z", "43,000원",

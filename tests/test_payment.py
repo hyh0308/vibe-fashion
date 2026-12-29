@@ -142,10 +142,10 @@ class TestPayment(unittest.TestCase):
         self.assertEqual(self.client.data["product_options"][0]["stock"], 2)
         self.assertEqual([cart["id"] for cart in self.client.data["carts"]], ["cart-2"])
 
-    def test_unpaid_order_is_never_recorded_as_paid(self):
+    def test_production_simulation_records_paid_without_payment_timestamp(self):
         process_test_payment(self.client, self.factory, "order-1", "user-1", "", unpaid_order=True)
         order = self.client.data["orders"][0]
-        self.assertEqual(order["status"], "unpaid")
+        self.assertEqual(order["status"], "paid")
         self.assertNotIn("paid_at", order)
         self.assertEqual(self.client.actions, ["claim", "stock", "amount", "delete", "paid"])
 

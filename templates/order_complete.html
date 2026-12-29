@@ -43,7 +43,7 @@
         <p class="d-flex justify-content-between fw-semibold mb-0"><span>{{ '주문 금액' if order['status'] in ('unpaid', 'cancelled') else '결제 금액' }}</span><strong>{{ format_price(order['total_amount']) }}원</strong></p>
         {% endif %}
       </div>
-      {% if order['status'] == 'unpaid' or test_order %}
+      {% if order['status'] in ('paid', 'unpaid') or test_order %}
         <p class="small text-secondary">실제 결제는 이루어지지 않았습니다.</p>
       {% endif %}
       <a class="btn btn-dark mt-2" href="{{ url_for('auth.mypage') }}">마이페이지로</a>

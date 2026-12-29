@@ -101,7 +101,7 @@ Callback URL을 등록하세요.
 
 ## 장바구니와 주문 배포
 
-기본적으로 더미 결제는 별도 테스트 Supabase DB에서만 사용할 수 있습니다. 테스트 DB에 필요한
+더미 결제는 별도 테스트 Supabase DB에서 사용할 수 있습니다. 테스트 DB에 필요한
 기본 테이블과 데이터를 준비하고 `supabase/migrations/202612290001_checkout.sql`,
 `supabase/migrations/202612290002_checkout_memo.sql`,
 `supabase/migrations/202612290003_create_pending_order.sql`,
@@ -131,16 +131,16 @@ Callback URL을 등록하세요.
 상태 배지와 주문 당시의 상품 내역, 배송지 및 금액을 보여 줍니다. 처리 중인
 pending 주문은 완료된 주문으로 표시하지 않습니다.
 
-운영 DB에서 미결제 주문을 받으려면, 운영 DB의 기존 스키마와 권한을
+운영 DB에서 모의 결제 주문을 받으려면, 운영 DB의 기존 스키마와 권한을
 확인한 뒤 `202612290006_unpaid_orders.sql`을 적용하고 운영 앱에서
 `CHECKOUT_PRODUCTION_SUPABASE_URL`을 운영 DB 주소로,
 `CHECKOUT_UNPAID_ENABLED`를 `true`로, `CHECKOUT_UNPAID_SECRET_KEY`를
 해당 운영 프로젝트의 서버 전용 서비스 역할 키로 설정하세요. 앱의 `SUPABASE_URL`이
-운영 DB 주소와 다르거나 필요한 설정이 없으면 미결제 주문은 차단됩니다. 키는 서버의 안전한
+운영 DB 주소와 다르거나 필요한 설정이 없으면 주문은 차단됩니다. 키는 서버의 안전한
 환경변수에만 저장하며 브라우저나 저장소에 노출하면 안 됩니다.
-미결제 주문은 실제 재고와 장바구니를 변경하지만 실제 결제는 하지 않습니다.
-실결제와 혼동하지 않도록 `unpaid` 상태로 저장하고 `paid_at`을 설정하지
-않습니다. 미결제 주문 기능을 끄려면 `CHECKOUT_UNPAID_ENABLED`를
+모의 결제 주문은 실제 재고와 장바구니를 변경하지만 실제 결제는 하지 않습니다.
+성공한 신규 주문은 `paid` 상태로 저장하지만 `paid_at`은 설정하지 않습니다.
+기존 `unpaid` 주문은 변경하지 않습니다. 주문 기능을 끄려면 `CHECKOUT_UNPAID_ENABLED`를
 제거하거나 `false`로 설정하세요.
 
 결제 단계의 여러 DB 요청은 **단일 트랜잭션이 아닙니다**. 오류나 통신 단절 시 이미
