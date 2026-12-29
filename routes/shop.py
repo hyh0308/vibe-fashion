@@ -470,9 +470,9 @@ def delete_cart_item_api(cart_id):
 
 
 def test_checkout_enabled():
-    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].rstrip("/")
-    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].rstrip("/")
-    current_url = current_app.config["SUPABASE_URL"].rstrip("/")
+    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].strip().rstrip("/")
+    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].strip().rstrip("/")
+    current_url = current_app.config["SUPABASE_URL"].strip().rstrip("/")
     return bool(test_url and production_url and test_url != production_url and current_url == test_url)
 
 
@@ -480,15 +480,26 @@ def test_payment_ready():
     return test_checkout_enabled() and bool(current_app.config["CHECKOUT_TEST_SECRET_KEY"])
 
 
+def unpaid_checkout_issues():
+    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].strip().rstrip("/")
+    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].strip().rstrip("/")
+    current_url = current_app.config["SUPABASE_URL"].strip().rstrip("/")
+    issues = []
+    if not production_url:
+        issues.append("운영 주문 DB 주소가 설정되지 않았습니다.")
+    elif current_url != production_url:
+        issues.append("앱의 DB 주소와 운영 주문 DB 주소가 다릅니다.")
+    elif test_url == production_url:
+        issues.append("테스트 DB와 운영 DB 주소가 같습니다.")
+    if current_app.config["CHECKOUT_UNPAID_ENABLED"].strip().lower() != "true":
+        issues.append("미결제 주문 기능이 활성화되지 않았습니다.")
+    if not current_app.config["CHECKOUT_UNPAID_SECRET_KEY"].strip():
+        issues.append("운영 주문 서버 키가 설정되지 않았습니다.")
+    return issues
+
+
 def unpaid_checkout_ready():
-    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].rstrip("/")
-    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].rstrip("/")
-    current_url = current_app.config["SUPABASE_URL"].rstrip("/")
-    return bool(
-        production_url and current_url == production_url and test_url != production_url
-        and current_app.config["CHECKOUT_UNPAID_ENABLED"].strip().lower() == "true"
-        and current_app.config["CHECKOUT_UNPAID_SECRET_KEY"]
-    )
+    return not unpaid_checkout_issues()
 
 
 class OrderCreateProblem(Exception):
@@ -534,7 +545,7 @@ def create_pending_order(client, name, phone, address):
 
 def checkout_service_client():
     if unpaid_checkout_ready():
-        key = current_app.config["CHECKOUT_UNPAID_SECRET_KEY"]
+        key = current_app.config["CHECKOUT_UNPAID_SECRET_KEY"].strip()
     elif test_payment_ready():
         key = current_app.config["CHECKOUT_TEST_SECRET_KEY"]
     else:
@@ -608,6 +619,12 @@ def checkout():
     total = subtotal + (0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE)
     unpaid_order = unpaid_checkout_ready()
     payment_enabled = test_payment_ready() or unpaid_order
+    if payment_enabled:
+        configuration_issues = []
+    elif test_checkout_enabled():
+        configuration_issues = ["테스트 주문 서버 키가 설정되지 않았습니다."]
+    else:
+        configuration_issues = unpaid_checkout_issues()
 
     if request.method == "POST":
         if not payment_enabled:
@@ -615,6 +632,7 @@ def checkout():
             return render_template(
                 "checkout.html", items=items, subtotal=subtotal, total=total,
                 payment_enabled=payment_enabled, unpaid_order=unpaid_order,
+                configuration_issues=configuration_issues,
             ), 403
         name = request.form.get("name", "").strip()
         phone = request.form.get("phone", "").strip()
@@ -645,11 +663,13 @@ def checkout():
         return render_template(
             "checkout.html", items=items, subtotal=subtotal, total=total,
             payment_enabled=payment_enabled, unpaid_order=unpaid_order,
+            configuration_issues=configuration_issues,
         ), 400
 
     return render_template(
         "checkout.html", items=items, subtotal=subtotal, total=total,
         payment_enabled=payment_enabled, unpaid_order=unpaid_order,
+        configuration_issues=configuration_issues,
     )
 
 

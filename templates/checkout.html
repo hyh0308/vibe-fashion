@@ -32,7 +32,12 @@
           {% elif payment_enabled %}
             <p class="small text-secondary">테스트 전용 더미 결제이며 실제 결제는 이루어지지 않습니다.</p>
           {% endif %}
-          {% if not payment_enabled %}<p class="alert alert-warning">주문 환경과 서버 전용 키가 설정되어야 주문할 수 있습니다.</p>{% endif %}
+          {% if not payment_enabled %}
+            <div class="alert alert-warning">
+              <p class="mb-1">주문할 수 없습니다. 사이트 관리자에게 다음 설정을 확인해 달라고 알려 주세요.</p>
+              <ul class="mb-0">{% for issue in configuration_issues %}<li>{{ issue }}</li>{% endfor %}</ul>
+            </div>
+          {% endif %}
           <button id="checkout-submit" class="btn btn-dark w-100" type="submit" {% if not payment_enabled %}disabled{% endif %}>{{ '주문 접수하기' if unpaid_order else '결제하기' }}</button>
         </div>
       </form>

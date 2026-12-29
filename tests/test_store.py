@@ -859,6 +859,38 @@ class StoreTestCase(unittest.TestCase):
                 self.assertFalse(unpaid_checkout_ready())
                 self.app.config[key] = original
 
+    def test_checkout_explains_configuration_without_exposing_values(self):
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        self.app.config.update(
+            SUPABASE_URL="https://production.supabase.co",
+            CHECKOUT_PRODUCTION_SUPABASE_URL="",
+            CHECKOUT_UNPAID_ENABLED="",
+            CHECKOUT_UNPAID_SECRET_KEY="",
+        )
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.execute.return_value.data = []
+        items = [{"name": "티셔츠", "color": "블랙", "size": "M", "price": 20000,
+                  "quantity": 1, "subtotal": 20000, "stock": 3}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items):
+            page = self.client.get("/order/checkout").get_data(as_text=True)
+            for message in ("운영 주문 DB 주소가 설정되지 않았습니다.",
+                            "미결제 주문 기능이 활성화되지 않았습니다.",
+                            "운영 주문 서버 키가 설정되지 않았습니다."):
+                self.assertIn(message, page)
+            self.app.config.update(
+                CHECKOUT_PRODUCTION_SUPABASE_URL=" https://production.supabase.co/ ",
+                CHECKOUT_UNPAID_SECRET_KEY="secret-not-for-page",
+            )
+            page = self.client.get("/order/checkout").get_data(as_text=True)
+            self.assertIn("미결제 주문 기능이 활성화되지 않았습니다.", page)
+            self.assertNotIn("운영 주문 DB 주소가 설정되지 않았습니다.", page)
+            self.assertNotIn("운영 주문 서버 키가 설정되지 않았습니다.", page)
+            self.assertNotIn("secret-not-for-page", page)
+
     def test_checkout_is_clearly_unpaid_and_uses_unpaid_completion(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
