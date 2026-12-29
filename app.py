@@ -39,6 +39,8 @@ def create_app(test_config=None):
         CHECKOUT_TEST_SUPABASE_URL=os.environ.get("CHECKOUT_TEST_SUPABASE_URL", ""),
         CHECKOUT_PRODUCTION_SUPABASE_URL=os.environ.get("CHECKOUT_PRODUCTION_SUPABASE_URL", ""),
         CHECKOUT_TEST_SECRET_KEY=os.environ.get("CHECKOUT_TEST_SECRET_KEY", ""),
+        CHECKOUT_UNPAID_ENABLED=os.environ.get("CHECKOUT_UNPAID_ENABLED", ""),
+        CHECKOUT_UNPAID_SECRET_KEY=os.environ.get("CHECKOUT_UNPAID_SECRET_KEY", ""),
         SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
         AUTH_SESSION_DIR=os.getenv("AUTH_SESSION_DIR")
         or (

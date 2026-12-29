@@ -120,7 +120,7 @@ def _verify_prices(client, items):
             raise PaymentProblem("상품 가격이 변경되었습니다.")
 
 
-def process_test_payment(user_client, service_factory, order_id, user_id, memo):
+def process_test_payment(user_client, service_factory, order_id, user_id, memo, unpaid_order=False):
     try:
         before = _snapshot(user_client, order_id, user_id, None)
     except (APIError, httpx.HTTPError, KeyError, TypeError, IndexError):
@@ -167,14 +167,17 @@ def process_test_payment(user_client, service_factory, order_id, user_id, memo):
             ).eq("option_id", item["option_id"]).eq("quantity", item["quantity"]).execute().data
             _one(deleted, item["cart_id"])
 
-        paid = service.table("orders").update({
+        completion = {"status": "unpaid"} if unpaid_order else {
             "status": "paid", "paid_at": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", order_id).eq("profile_id", user_id).eq("status", "pending").eq(
+        }
+        paid = service.table("orders").update(completion).eq(
+            "id", order_id
+        ).eq("profile_id", user_id).eq("status", "pending").eq(
             "payment_attempt_id", attempt
         ).eq("total_amount", str(total)).eq("shipping_fee", str(shipping)).execute().data
         _one(paid, order_id)
     except (APIError, httpx.HTTPError, PaymentProblem, KeyError, TypeError, IndexError):
-        current_app.logger.error("테스트 주문이 부분 처리되었거나 처리 결과를 확인할 수 없습니다.")
+        current_app.logger.error("주문이 부분 처리되었거나 처리 결과를 확인할 수 없습니다.")
         raise PaymentProblem(
             "주문이 부분 처리되었을 수 있습니다. 다시 시도하지 말고 관리자에게 문의해 주세요.", 503
         )

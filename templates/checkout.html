@@ -27,9 +27,13 @@
             <label class="form-label" for="memo">배송 메모 <span class="text-secondary">(선택)</span></label>
             <textarea class="form-control" id="memo" name="memo" rows="2" maxlength="500">{{ request.form.get('memo', '') }}</textarea>
           </div>
-          <p class="small text-secondary">테스트 전용 더미 결제이며 실제 결제는 이루어지지 않습니다.</p>
-          {% if not payment_enabled %}<p class="alert alert-warning">별도 테스트 환경과 서버 전용 키가 설정되어야 더미 결제를 이용할 수 있습니다.</p>{% endif %}
-          <button id="checkout-submit" class="btn btn-dark w-100" type="submit" {% if not payment_enabled %}disabled{% endif %}>결제하기</button>
+          {% if unpaid_order %}
+            <p class="alert alert-warning">결제 없이 주문이 접수됩니다. 실제 결제는 이루어지지 않으며 상품 재고와 장바구니가 변경됩니다.</p>
+          {% elif payment_enabled %}
+            <p class="small text-secondary">테스트 전용 더미 결제이며 실제 결제는 이루어지지 않습니다.</p>
+          {% endif %}
+          {% if not payment_enabled %}<p class="alert alert-warning">주문 환경과 서버 전용 키가 설정되어야 주문할 수 있습니다.</p>{% endif %}
+          <button id="checkout-submit" class="btn btn-dark w-100" type="submit" {% if not payment_enabled %}disabled{% endif %}>{{ '주문 접수하기' if unpaid_order else '결제하기' }}</button>
         </div>
       </form>
     </div>
@@ -47,7 +51,7 @@
           <hr>
           <p class="d-flex justify-content-between"><span>상품 금액</span><span>{{ format_price(subtotal) }}원</span></p>
           <p class="d-flex justify-content-between"><span>배송비</span><span>{% if shipping_fee(subtotal) == 0 %}무료{% else %}{{ format_price(shipping_fee(subtotal)) }}원{% endif %}</span></p>
-          <p class="d-flex justify-content-between fw-semibold mb-0"><span>최종 금액</span><span>{{ format_price(total) }}원</span></p>
+          <p class="d-flex justify-content-between fw-semibold mb-0"><span>{{ '주문 금액' if unpaid_order else '최종 금액' }}</span><span>{{ format_price(total) }}원</span></p>
         </div>
       </div>
     </aside>

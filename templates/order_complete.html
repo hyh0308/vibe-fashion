@@ -6,7 +6,7 @@
     <div class="card-body p-4 p-md-5">
       <div class="success-mark mx-auto mb-4">✓</div>
       <p class="eyebrow mb-2">ORDER COMPLETE</p>
-      <h1 class="display-6 fw-semibold mb-3">주문이 완료됐어요<span class="brand-mark">.</span></h1>
+      <h1 class="display-6 fw-semibold mb-3">{{ '주문이 접수됐어요' if order['status'] == 'unpaid' else '주문이 완료됐어요' }}<span class="brand-mark">.</span></h1>
       <p class="text-secondary">{{ order['recipient_name'] }}님, VIBE-FASHION을 이용해 주셔서 감사합니다.</p>
       <div class="order-details text-start border rounded p-3 my-4">
         <p class="d-flex justify-content-between gap-3"><span class="text-secondary">주문 번호</span><strong class="text-break text-end">{{ order['order_number'] }}</strong></p>
@@ -31,9 +31,11 @@
       </div>
       <div class="text-start border rounded p-3 my-4">
         <p class="d-flex justify-content-between mb-2"><span>배송비</span><span>{% if order['shipping_fee'] == 0 %}무료{% else %}{{ format_price(order['shipping_fee']) }}원{% endif %}</span></p>
-        <p class="d-flex justify-content-between fw-semibold mb-0"><span>결제 금액</span><strong>{{ format_price(order['total_amount']) }}원</strong></p>
+        <p class="d-flex justify-content-between fw-semibold mb-0"><span>{{ '주문 금액' if order['status'] == 'unpaid' else '결제 금액' }}</span><strong>{{ format_price(order['total_amount']) }}원</strong></p>
       </div>
-      <p class="small text-secondary">데모 스토어에서는 결제가 진행되지 않습니다.</p>
+      {% if order['status'] == 'unpaid' or test_order %}
+        <p class="small text-secondary">실제 결제는 이루어지지 않았습니다.</p>
+      {% endif %}
       <a class="btn btn-dark mt-2" href="{{ url_for('auth.mypage') }}">마이페이지로</a>
       <a class="btn btn-outline-dark mt-2" href="{{ url_for('shop.index') }}">쇼핑 계속하기</a>
     </div>

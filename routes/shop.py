@@ -480,6 +480,17 @@ def test_payment_ready():
     return test_checkout_enabled() and bool(current_app.config["CHECKOUT_TEST_SECRET_KEY"])
 
 
+def unpaid_checkout_ready():
+    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].rstrip("/")
+    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].rstrip("/")
+    current_url = current_app.config["SUPABASE_URL"].rstrip("/")
+    return bool(
+        production_url and current_url == production_url and test_url != production_url
+        and current_app.config["CHECKOUT_UNPAID_ENABLED"].strip().lower() == "true"
+        and current_app.config["CHECKOUT_UNPAID_SECRET_KEY"]
+    )
+
+
 class OrderCreateProblem(Exception):
     def __init__(self, message, status):
         super().__init__(message)
@@ -501,7 +512,10 @@ def create_pending_order(client, name, phone, address):
         if error.code == "P0001" and error.message in messages:
             message, status = messages[error.message]
             raise OrderCreateProblem(message, status)
-        if error.code == "23505" and "test_one_pending_order_per_user" in error.message:
+        if error.code == "23505" and (
+            "test_one_pending_order_per_user" in error.message
+            or "unpaid_one_pending_order_per_user" in error.message
+        ):
             raise OrderCreateProblem("처리되지 않은 주문이 있습니다. 관리자에게 문의해 주세요.", 409)
         current_app.logger.error("주문 생성 요청이 거부되었습니다.")
         raise OrderCreateProblem("주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요.", 503)
@@ -518,17 +532,21 @@ def create_pending_order(client, name, phone, address):
     return order_id, order_number
 
 
-def test_service_client():
-    if not test_payment_ready():
-        raise PaymentProblem("별도 테스트 결제 환경이 설정되지 않았습니다.", 503)
+def checkout_service_client():
+    if unpaid_checkout_ready():
+        key = current_app.config["CHECKOUT_UNPAID_SECRET_KEY"]
+    elif test_payment_ready():
+        key = current_app.config["CHECKOUT_TEST_SECRET_KEY"]
+    else:
+        raise PaymentProblem("주문 환경이 설정되지 않았습니다.", 503)
     try:
         return create_client(
-            current_app.config["SUPABASE_URL"], current_app.config["CHECKOUT_TEST_SECRET_KEY"],
+            current_app.config["SUPABASE_URL"], key,
             options=ClientOptions(persist_session=False, auto_refresh_token=False),
         )
     except (SupabaseException, httpx.HTTPError, ValueError):
-        current_app.logger.error("테스트 결제 서버에 연결하지 못했습니다.")
-        raise PaymentProblem("테스트 결제 환경을 확인해 주세요.", 503)
+        current_app.logger.error("주문 서버에 연결하지 못했습니다.")
+        raise PaymentProblem("주문 환경을 확인해 주세요.", 503)
 
 
 @shop.post("/order/create")
@@ -536,8 +554,8 @@ def test_service_client():
 def create_order_api():
     if not valid_csrf_token():
         return jsonify(success=False, message="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요."), 400
-    if not test_checkout_enabled():
-        return jsonify(success=False, message="주문 생성은 별도 테스트 환경에서만 이용할 수 있습니다."), 403
+    if not (test_checkout_enabled() or unpaid_checkout_ready()):
+        return jsonify(success=False, message="주문 생성 환경이 설정되지 않았습니다."), 403
     data = request.get_json(silent=True) if request.is_json else request.form
     if not isinstance(data, Mapping):
         return jsonify(success=False, message="배송 정보를 확인해 주세요."), 400
@@ -554,13 +572,16 @@ def create_order_api():
 @shop.post("/order/<uuid:order_id>/pay")
 @login_required
 def pay_pending_order(order_id):
-    if not test_payment_ready():
-        abort(403, description="더미 결제는 별도 테스트 환경에서만 이용할 수 있습니다.")
+    if not (test_payment_ready() or unpaid_checkout_ready()):
+        abort(403, description="주문 환경이 설정되지 않았습니다.")
     memo = request.form.get("memo", "").strip()
     if len(memo) > 500:
         abort(400, description="배송 메모는 500자 이내로 입력해 주세요.")
     try:
-        process_test_payment(user_supabase_client(), test_service_client, str(order_id), session["user_id"], memo)
+        process_test_payment(
+            user_supabase_client(), checkout_service_client, str(order_id), session["user_id"], memo,
+            unpaid_order=unpaid_checkout_ready(),
+        )
     except PaymentProblem as error:
         flash(error.message, "error")
         return redirect(url_for("shop.view_cart"))
@@ -585,14 +606,15 @@ def checkout():
 
     subtotal = sum(item["subtotal"] for item in items)
     total = subtotal + (0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE)
-    payment_enabled = test_payment_ready()
+    unpaid_order = unpaid_checkout_ready()
+    payment_enabled = test_payment_ready() or unpaid_order
 
     if request.method == "POST":
         if not payment_enabled:
-            flash("더미 결제는 별도 테스트 환경에서만 이용할 수 있습니다.", "error")
+            flash("주문 환경이 설정되지 않았습니다.", "error")
             return render_template(
                 "checkout.html", items=items, subtotal=subtotal, total=total,
-                payment_enabled=payment_enabled,
+                payment_enabled=payment_enabled, unpaid_order=unpaid_order,
             ), 403
         name = request.form.get("name", "").strip()
         phone = request.form.get("phone", "").strip()
@@ -611,7 +633,10 @@ def checkout():
             try:
                 client = user_supabase_client()
                 order_id, _ = create_pending_order(client, name, phone, address)
-                process_test_payment(client, test_service_client, order_id, session["user_id"], memo)
+                process_test_payment(
+                    client, checkout_service_client, order_id, session["user_id"], memo,
+                    unpaid_order=unpaid_order,
+                )
             except (OrderCreateProblem, PaymentProblem) as error:
                 flash(error.message, "error")
                 return redirect(url_for("shop.view_cart"))
@@ -619,12 +644,12 @@ def checkout():
 
         return render_template(
             "checkout.html", items=items, subtotal=subtotal, total=total,
-            payment_enabled=payment_enabled,
+            payment_enabled=payment_enabled, unpaid_order=unpaid_order,
         ), 400
 
     return render_template(
         "checkout.html", items=items, subtotal=subtotal, total=total,
-        payment_enabled=payment_enabled,
+        payment_enabled=payment_enabled, unpaid_order=unpaid_order,
     )
 
 
@@ -644,11 +669,11 @@ def order_complete_by_id(order_id):
 def render_completed_order(field, value):
     try:
         rows = user_supabase_client().table("orders").select(
-            "order_number,recipient_name,recipient_phone,shipping_address,"
+            "order_number,recipient_name,recipient_phone,shipping_address,status,"
             "total_amount,shipping_fee,created_at,"
             "items:order_items(product_name,color,size,quantity,price)"
-        ).eq(field, value).eq("profile_id", session["user_id"]).eq(
-            "status", "paid"
+        ).eq(field, value).eq("profile_id", session["user_id"]).in_(
+            "status", ["paid", "unpaid"]
         ).limit(1).execute().data
     except (APIError, httpx.HTTPError):
         current_app.logger.error("주문을 조회하지 못했습니다.")
@@ -658,7 +683,9 @@ def render_completed_order(field, value):
     if not rows[0].get("items"):
         current_app.logger.error("완료된 주문의 상품 정보를 조회하지 못했습니다.")
         abort(503, description="주문 상품을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-    return render_template("order_complete.html", order=rows[0])
+    return render_template(
+        "order_complete.html", order=rows[0], test_order=test_checkout_enabled()
+    )
 
 
 def get_cart_items():

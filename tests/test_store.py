@@ -837,6 +837,58 @@ class StoreTestCase(unittest.TestCase):
             }).status_code, 403)
             user_client.rpc.assert_not_called()
 
+    def test_unpaid_checkout_requires_explicit_flag_matching_url_and_secret(self):
+        from routes.shop import unpaid_checkout_ready
+
+        with self.app.app_context():
+            self.app.config.update(
+                SUPABASE_URL="https://production.supabase.co",
+                CHECKOUT_PRODUCTION_SUPABASE_URL="https://production.supabase.co",
+                CHECKOUT_UNPAID_ENABLED="true",
+                CHECKOUT_UNPAID_SECRET_KEY="unpaid-test-key",
+            )
+            self.assertTrue(unpaid_checkout_ready())
+            for key, value in (
+                ("CHECKOUT_UNPAID_ENABLED", ""),
+                ("CHECKOUT_UNPAID_SECRET_KEY", ""),
+                ("CHECKOUT_PRODUCTION_SUPABASE_URL", "https://other.supabase.co"),
+                ("CHECKOUT_TEST_SUPABASE_URL", "https://production.supabase.co"),
+            ):
+                original = self.app.config[key]
+                self.app.config[key] = value
+                self.assertFalse(unpaid_checkout_ready())
+                self.app.config[key] = original
+
+    def test_checkout_is_clearly_unpaid_and_uses_unpaid_completion(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        self.app.config.update(
+            SUPABASE_URL="https://production.supabase.co",
+            CHECKOUT_UNPAID_ENABLED="true",
+            CHECKOUT_UNPAID_SECRET_KEY="unpaid-test-key",
+        )
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.execute.return_value.data = []
+        order_id = "11111111-1111-4111-8111-111111111111"
+        user_client.rpc.return_value.execute.return_value.data = [{"order_id": order_id, "order_number": "order-123"}]
+        items = [{"name": "티셔츠", "color": "블랙", "size": "M", "price": 20000,
+                  "quantity": 1, "subtotal": 20000, "stock": 3}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items), \
+             patch("routes.shop.process_test_payment") as payment:
+            page = self.client.get("/order/checkout").get_data(as_text=True)
+            self.assertIn("주문 접수하기", page)
+            self.assertIn("실제 결제는 이루어지지 않으며", page)
+            response = self.client.post("/order/checkout", data={
+                "csrf_token": token, "name": "홍길동",
+                "phone": "010-1234-5678", "address": "서울시 마포구",
+            })
+        self.assertEqual(response.location, f"/order/complete/{order_id}")
+        self.assertTrue(payment.call_args.kwargs["unpaid_order"])
+
     def test_uncertain_checkout_does_not_send_user_to_placeholder_orders(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
@@ -907,7 +959,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.limit.return_value.execute
         result.return_value.data = []
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client):
@@ -915,7 +967,7 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         query = user_client.table.return_value.select.return_value.eq.return_value
         query.eq.assert_called_once_with("profile_id", "user-1")
-        query.eq.return_value.eq.assert_called_once_with("status", "paid")
+        query.eq.return_value.in_.assert_called_once_with("status", ["paid", "unpaid"])
         user_client.reset_mock()
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client):
@@ -923,7 +975,7 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         query = user_client.table.return_value.select.return_value.eq.return_value
         query.eq.assert_called_once_with("profile_id", "user-1")
-        query.eq.return_value.eq.assert_called_once_with("status", "paid")
+        query.eq.return_value.in_.assert_called_once_with("status", ["paid", "unpaid"])
 
     def test_completed_order_shows_snapshot_delivery_and_navigation(self):
         order_id = "11111111-1111-4111-8111-111111111111"
@@ -931,11 +983,11 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        orders = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        orders = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.limit.return_value.execute
         orders.return_value.data = [{
             "order_number": "ORDER-123", "recipient_name": "홍길동", "recipient_phone": "010-1234-5678",
             "shipping_address": "서울시 마포구", "total_amount": 43000, "shipping_fee": 3000,
-            "created_at": "2026-12-29", "items": [
+            "created_at": "2026-12-29", "status": "paid", "items": [
                 {"product_name": "티셔츠", "color": "블랙", "size": "M", "quantity": 2, "price": 20000},
                 {"product_name": "사은품", "color": "화이트", "size": "S", "quantity": 1, "price": 0},
             ],
@@ -951,6 +1003,10 @@ class StoreTestCase(unittest.TestCase):
                     self.assertIn(text, html)
                 self.assertIn('href="/mypage">마이페이지로</a>', html)
                 self.assertIn('href="/">쇼핑 계속하기</a>', html)
+            orders.return_value.data[0]["status"] = "unpaid"
+            html = self.client.get(f"/order/complete/{order_id}").get_data(as_text=True)
+            self.assertIn("주문이 접수됐어요", html)
+            self.assertIn("실제 결제는 이루어지지 않았습니다", html)
 
     def test_completed_order_requires_login_and_reports_missing_items(self):
         order_id = "11111111-1111-4111-8111-111111111111"
@@ -959,7 +1015,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.limit.return_value.execute
         result.return_value.data = [{"items": []}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \

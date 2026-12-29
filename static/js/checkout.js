@@ -3,6 +3,7 @@
   const button = document.getElementById("checkout-submit");
   if (!form || !button) return;
   const initiallyDisabled = button.disabled;
+  const initialText = button.textContent;
   let submitting = false;
 
   form.addEventListener("submit", (event) => {
@@ -19,7 +20,7 @@
     if (event.persisted) {
       submitting = false;
       button.disabled = initiallyDisabled;
-      button.textContent = "결제하기";
+      button.textContent = initialText;
     }
   });
 })();
