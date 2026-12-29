@@ -2,26 +2,52 @@
 {% block title %}마이페이지 | VIBE-FASHION{% endblock %}
 {% block heading %}마이페이지{% endblock %}
 {% block auth_content %}
-<p>로그인되었습니다.</p>
-{% if account_error %}
-  <p class="text-danger" role="alert">회원 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
-{% else %}
-  {% if profile and profile.full_name %}<p>{{ profile.full_name }}님</p>{% endif %}
-  <h2 class="h5 mt-4">최근 주문</h2>
-  {% for order in orders %}
-    <p><a href="{{ url_for('shop.order_complete', reference=order.order_number) }}">{{ order.order_number }}</a> · {{ order.status }} · {{ format_price(order.total_amount) }}원</p>
-  {% else %}
-    <p>주문 내역이 없습니다.</p>
-  {% endfor %}
-  <h2 class="h5 mt-4">최근 환불</h2>
-  {% for refund in refunds %}
-    <p>{{ refund.category }} · {{ refund.status }}</p>
-  {% else %}
-    <p>환불 내역이 없습니다.</p>
-  {% endfor %}
-{% endif %}
-<form method="post" action="{{ url_for('auth.logout') }}">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button class="btn btn-outline-dark" type="submit">로그아웃</button>
-</form>
+<ul class="nav nav-tabs" id="mypage-tabs" role="tablist">
+  <li class="nav-item" role="presentation">
+    <button class="nav-link active" id="profile-tab" data-bs-toggle="tab" data-bs-target="#profile-panel" type="button" role="tab" aria-controls="profile-panel" aria-selected="true">내 정보</button>
+  </li>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link" id="orders-tab" data-bs-toggle="tab" data-bs-target="#orders-panel" type="button" role="tab" aria-controls="orders-panel" aria-selected="false">주문 내역</button>
+  </li>
+  <li class="nav-item" role="presentation">
+    <button class="nav-link" id="refunds-tab" data-bs-toggle="tab" data-bs-target="#refunds-panel" type="button" role="tab" aria-controls="refunds-panel" aria-selected="false">환불 내역</button>
+  </li>
+</ul>
+<div class="tab-content pt-4">
+  <section class="tab-pane fade show active" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" tabindex="0">
+    {% if account_error %}
+      <p class="text-danger" role="alert">회원 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
+    {% elif not profile %}
+      <p class="text-danger" role="alert">프로필 정보를 찾을 수 없습니다.</p>
+    {% else %}
+      <dl class="row mb-4">
+        <dt class="col-4">이름</dt><dd class="col-8">{{ profile.full_name or '미등록' }}</dd>
+        <dt class="col-4">이메일</dt><dd class="col-8 text-break">{{ profile.email or '미등록' }}</dd>
+        <dt class="col-4">전화번호</dt><dd class="col-8">{{ profile.phone or '미등록' }}</dd>
+      </dl>
+      <form method="post" action="{{ url_for('auth.update_profile') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="mb-3">
+          <label class="form-label" for="full_name">이름</label>
+          <input class="form-control" id="full_name" name="full_name" type="text" maxlength="100" autocomplete="name" value="{{ profile.full_name or '' }}">
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="phone">전화번호</label>
+          <input class="form-control" id="phone" name="phone" type="tel" maxlength="30" autocomplete="tel" value="{{ profile.phone or '' }}">
+        </div>
+        <button class="btn btn-dark" type="submit">저장</button>
+      </form>
+    {% endif %}
+    <form class="mt-4" method="post" action="{{ url_for('auth.logout') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn btn-outline-dark" type="submit">로그아웃</button>
+    </form>
+  </section>
+  <section class="tab-pane fade" id="orders-panel" role="tabpanel" aria-labelledby="orders-tab" tabindex="0">
+    <p>아직 주문 내역이 없습니다.</p>
+  </section>
+  <section class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
+    <p>아직 환불 내역이 없습니다.</p>
+  </section>
+</div>
 {% endblock %}

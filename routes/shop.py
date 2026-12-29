@@ -280,8 +280,8 @@ def checkout():
             return redirect(url_for("shop.view_cart"))
         except (httpx.HTTPError, RuntimeError):
             current_app.logger.error("주문 결과를 확인하지 못했습니다.")
-            flash("주문 결과를 확인하지 못했습니다. 다시 시도하기 전에 마이페이지의 주문 내역을 확인해 주세요.", "error")
-            return redirect(url_for("auth.mypage"))
+            flash("주문이 접수되었을 수 있습니다. 중복 주문을 방지하려면 다시 시도하지 말고 관리자에게 문의해 주세요.", "error")
+            return redirect(url_for("shop.view_cart"))
         return redirect(url_for("shop.order_complete", reference=reference))
 
     return render_template("checkout.html", items=items, total=total)

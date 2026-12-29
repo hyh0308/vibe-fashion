@@ -5,6 +5,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
+
 from app import create_app
 
 
@@ -173,6 +175,27 @@ class StoreTestCase(unittest.TestCase):
         })
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+    def test_uncertain_checkout_does_not_send_user_to_placeholder_orders(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.rpc.return_value.execute.side_effect = httpx.ConnectError("offline")
+        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items) as cart_items:
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.client.post("/checkout", data={
+                    "csrf_token": token, "name": "홍길동",
+                    "phone": "010-1234-5678", "address": "서울시 마포구",
+                })
+            self.assertEqual(response.location, "/cart")
+            cart_items.return_value = []
+            cart = self.client.get(response.location)
+        self.assertIn("중복 주문을 방지하려면 다시 시도하지 말고".encode(), cart.data)
 
     def test_unavailable_cart_item_can_be_removed_but_not_ordered(self):
         token = self.csrf_token()

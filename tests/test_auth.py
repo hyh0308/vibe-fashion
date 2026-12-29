@@ -15,7 +15,7 @@ from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
 from app import RedactingRequestHandler, create_app
-from routes.auth import FileSessionStore, get_account_details, user_supabase_client
+from routes.auth import FileSessionStore, get_profile, user_supabase_client
 
 
 class AuthTestCase(unittest.TestCase):
@@ -60,9 +60,11 @@ class AuthTestCase(unittest.TestCase):
         patcher = patch.object(SyncGoTrueClient, "_request", autospec=True, side_effect=fake_request)
         patcher.start()
         self.addCleanup(patcher.stop)
-        details_patcher = patch("routes.auth.get_account_details", return_value=(None, [], []))
-        details_patcher.start()
-        self.addCleanup(details_patcher.stop)
+        profile_patcher = patch("routes.auth.get_profile", return_value={
+            "full_name": None, "email": "test@example.com", "phone": None,
+        })
+        profile_patcher.start()
+        self.addCleanup(profile_patcher.stop)
 
     def post(self, url, **data):
         self.client.get("/auth/login")
@@ -435,25 +437,98 @@ class AuthTestCase(unittest.TestCase):
             self.assertEqual(second.postgrest.session.headers["Authorization"], "Bearer other-access-token")
         self.assertIsNot(first, second)
 
-    def test_account_data_queries_are_scoped_to_the_current_user(self):
+    def test_profile_query_is_scoped_to_the_current_user(self):
         client = Mock()
         profile = client.table.return_value.select.return_value.eq.return_value
         profile.limit.return_value.execute.return_value.data = []
-        records = profile.order.return_value.limit.return_value.execute.return_value
-        records.data = []
         with self.app.test_request_context("/mypage"):
             from flask import session
             session["user_id"] = "user-1"
             with patch("routes.auth.user_supabase_client", return_value=client):
-                self.assertEqual(get_account_details(), (None, [], []))
-        tables = [call.args[0] for call in client.table.call_args_list]
-        self.assertEqual(tables, ["profiles", "orders", "refunds"])
+                self.assertIsNone(get_profile())
+        client.table.assert_called_once_with("profiles")
+        client.table.return_value.select.assert_called_once_with("full_name,email,phone")
+        client.table.return_value.select.return_value.eq.assert_called_once_with("id", "user-1")
+
+    def test_mypage_shows_profile_and_three_tabs(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        profile = {"full_name": "홍길동", "email": "test@example.com", "phone": "010-1234"}
+        with patch("routes.auth.get_profile", return_value=profile):
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertEqual(html.count('data-bs-toggle="tab"'), 3)
+        for text in ("내 정보", "주문 내역", "환불 내역", "홍길동", "test@example.com",
+                     "010-1234", "아직 주문 내역이 없습니다", "아직 환불 내역이 없습니다"):
+            self.assertIn(text, html)
+        self.assertNotIn("이 페이지는 실습이 진행되며 내용이 채워집니다", html)
+        self.assertIn('action="/mypage/profile"', html)
+
+    def test_mypage_reports_missing_profile_and_backend_failure(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with patch("routes.auth.get_profile", return_value=None):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.client.get("/mypage")
+            self.assertIn("프로필 정보를 찾을 수 없습니다".encode(), response.data)
+            self.assertNotIn(b'action="/mypage/profile"', response.data)
+        with patch("routes.auth.get_profile", side_effect=httpx.ConnectError("fake-access-token")):
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.client.get("/mypage")
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("회원 정보를 불러오지 못했습니다".encode(), response.data)
+            self.assertNotIn("fake-access-token", str(logs.output))
+
+    def test_profile_update_requires_login_and_csrf(self):
+        self.assertEqual(self.client.get("/mypage").location, "/auth/login?error=login_required")
         self.assertEqual(
-            client.table.return_value.select.return_value.eq.call_args_list,
-            [unittest.mock.call("id", "user-1"),
-             unittest.mock.call("profile_id", "user-1"),
-             unittest.mock.call("profile_id", "user-1")],
+            self.post("/mypage/profile", full_name="이름", phone="010").location,
+            "/auth/login?error=login_required",
         )
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.assertEqual(self.client.post("/mypage/profile", data={
+            "full_name": "이름", "phone": "010",
+        }).status_code, 400)
+
+    def test_profile_update_uses_user_client_and_only_editable_fields(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        client = Mock()
+        client.table.return_value.update.return_value.eq.return_value.execute.return_value.data = [{"id": "user-1"}]
+        with patch("routes.auth.user_supabase_client", return_value=client):
+            response = self.post(
+                "/mypage/profile", full_name=" 새 이름 ", phone=" 010-1234 ",
+                email="other@example.com", role="admin", profile_id="user-2",
+            )
+        self.assertEqual(response.location, "/mypage")
+        client.table.assert_called_once_with("profiles")
+        update = client.table.return_value.update
+        update.assert_called_once_with({"full_name": "새 이름", "phone": "010-1234"})
+        update.return_value.eq.assert_called_once_with("id", "user-1")
+        with self.client.session_transaction() as store_session:
+            self.assertIn(["success", "내 정보를 수정했습니다."], store_session["_flashes"])
+
+    def test_profile_update_rejects_missing_or_overlong_fields(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        client = Mock()
+        with patch("routes.auth.user_supabase_client", return_value=client):
+            for fields in ({"full_name": "이름"}, {"full_name": "a" * 101, "phone": "010"}):
+                response = self.post("/mypage/profile", **fields)
+                self.assertEqual(response.location, "/mypage")
+            client.table.assert_not_called()
+
+    def test_profile_update_reports_missing_profile_and_backend_failure(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        client = Mock()
+        execute = client.table.return_value.update.return_value.eq.return_value.execute
+        execute.return_value.data = []
+        with patch("routes.auth.user_supabase_client", return_value=client):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.post("/mypage/profile", full_name="이름", phone="010")
+            self.assertIn("프로필을 수정하지 못했습니다".encode(), self.client.get(response.location).data)
+            execute.side_effect = httpx.ConnectError("fake-access-token")
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.post("/mypage/profile", full_name="이름", phone="010")
+            self.assertIn("프로필을 수정하지 못했습니다".encode(), self.client.get(response.location).data)
+            self.assertNotIn("fake-access-token", str(logs.output))
 
     def test_expired_browser_session_requires_login(self):
         self.post("/auth/login", email="test@example.com", password="secret123")

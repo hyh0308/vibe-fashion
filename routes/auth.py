@@ -14,7 +14,7 @@ from postgrest.exceptions import APIError
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from flask import Blueprint, current_app, g, redirect, render_template, request, session, url_for
+from flask import Blueprint, current_app, flash, g, redirect, render_template, request, session, url_for
 from supabase import ClientOptions, create_client
 from supabase_auth import SyncSupportedStorage
 from supabase_auth.errors import AuthError
@@ -611,24 +611,47 @@ def logout():
 @login_required
 def mypage():
     try:
-        profile, orders, refunds = get_account_details()
+        profile = get_profile()
     except (APIError, httpx.HTTPError):
         current_app.logger.error("회원 정보를 조회하지 못했습니다.")
         return render_template("auth/mypage.html", account_error=True), 503
-    return render_template(
-        "auth/mypage.html", profile=profile,
-        orders=orders, refunds=refunds,
-    )
+    if not profile:
+        current_app.logger.error("프로필 정보를 찾지 못했습니다.")
+    return render_template("auth/mypage.html", profile=profile)
 
 
-def get_account_details():
+def get_profile():
     client = user_supabase_client()
-    user_id = session["user_id"]
-    profiles = client.table("profiles").select("full_name,email").eq("id", user_id).limit(1).execute().data
-    orders = client.table("orders").select("order_number,status,total_amount").eq(
-        "profile_id", user_id
-    ).order("created_at", desc=True).limit(20).execute().data
-    refunds = client.table("refunds").select("status,category").eq(
-        "profile_id", user_id
-    ).order("created_at", desc=True).limit(20).execute().data
-    return profiles[0] if profiles else None, orders, refunds
+    profiles = client.table("profiles").select("full_name,email,phone").eq(
+        "id", session["user_id"]
+    ).limit(1).execute().data
+    return profiles[0] if profiles else None
+
+
+@auth.post("/mypage/profile")
+@login_required
+def update_profile():
+    full_name = request.form.get("full_name")
+    phone = request.form.get("phone")
+    if full_name is None or phone is None:
+        flash("이름과 전화번호 입력란을 확인해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+    full_name, phone = full_name.strip(), phone.strip()
+    if len(full_name) > 100 or len(phone) > 30:
+        flash("이름은 100자, 전화번호는 30자 이내로 입력해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+    try:
+        profiles = user_supabase_client().table("profiles").update({
+            "full_name": full_name or None,
+            "phone": phone or None,
+        }).eq("id", session["user_id"]).execute().data
+        if not profiles:
+            current_app.logger.error("수정할 프로필을 찾지 못했습니다.")
+            flash("프로필을 수정하지 못했습니다. 다시 시도해 주세요.", "error")
+            return redirect(url_for("auth.mypage"))
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("프로필을 수정하지 못했습니다.")
+        flash("프로필을 수정하지 못했습니다. 다시 시도해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+    flash("내 정보를 수정했습니다.", "success")
+    return redirect(url_for("auth.mypage"))
