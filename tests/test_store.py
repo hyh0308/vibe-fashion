@@ -255,6 +255,264 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(self.client.get("/checkout").location, "/auth/login?error=login_required")
         self.assertEqual(self.client.get("/order/example").location, "/auth/login?error=login_required")
 
+    def test_cart_add_api_requires_login_before_csrf(self):
+        response = self.client.post("/cart/add", json={"option_id": "missing", "quantity": 1})
+        self.assertEqual(response.location, "/auth/login?error=login_required")
+
+    def test_cart_add_api_inserts_and_accumulates_using_user_identity(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        option_id = "11111111-1111-1111-1111-111111111111"
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        options.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": option_id, "product_id": product_id, "stock": 10,
+        }]
+        carts.upsert.return_value.execute.return_value.data = [{"id": "cart-1"}]
+        query = carts.select.return_value.eq.return_value.eq.return_value.execute
+        query.return_value.data = []
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            payload = {"option_id": option_id, "quantity": 3, "product_id": "forged", "profile_id": "other"}
+            self.assertEqual(self.client.post("/cart/add", json=payload).status_code, 400)
+            response = self.client.post("/cart/add", json=payload, headers={"X-CSRF-Token": token})
+            self.assertEqual(response.get_json(), {"success": True, "message": "장바구니에 담겼습니다"})
+            carts.upsert.assert_called_once_with({
+                "profile_id": "user-1", "option_id": option_id, "product_id": product_id, "quantity": 3,
+            }, on_conflict="profile_id,option_id", ignore_duplicates=True)
+            query.return_value.data = [{"id": "cart-1", "quantity": 3}]
+            carts.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"id": "cart-1"}]
+            response = self.client.post("/cart/add", data={
+                "option_id": option_id, "quantity": "2", "csrf_token": token,
+            })
+            self.assertEqual(response.status_code, 200)
+            carts.update.assert_called_once_with({"quantity": 5})
+
+    def test_cart_add_api_rejects_insufficient_stock_without_writing(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        option_id = "11111111-1111-1111-1111-111111111111"
+        options.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": option_id, "product_id": "product-1", "stock": 4,
+        }]
+        query = carts.select.return_value.eq.return_value.eq.return_value.execute
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            for existing, requested in (([], 5), ([{"id": "cart-1", "quantity": 3}], 2)):
+                query.return_value.data = existing
+                response = self.client.post("/cart/add", json={"option_id": option_id, "quantity": requested},
+                                            headers={"X-CSRF-Token": token})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.get_json(), {"success": False, "message": "재고가 부족합니다(현재 4개)"})
+            carts.insert.assert_not_called()
+            carts.update.assert_not_called()
+            carts.upsert.assert_not_called()
+
+    def test_cart_add_api_rejects_invalid_data_and_missing_options(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
+        headers = {"X-CSRF-Token": token}
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            option_id = "11111111-1111-1111-1111-111111111111"
+            for value in (0, -1, 1.5, True, "1.5", None):
+                response = self.client.post("/cart/add", json={"option_id": option_id, "quantity": value}, headers=headers)
+                self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.client.post("/cart/add", json={"option_id": "invalid", "quantity": 1}, headers=headers).status_code, 400)
+            self.assertEqual(self.client.post("/cart/add", json={"option_id": option_id, "quantity": 1}, headers=headers).status_code, 404)
+            user_client.table.return_value.insert.assert_not_called()
+            user_client.table.return_value.update.assert_not_called()
+            user_client.table.return_value.upsert.assert_not_called()
+
+    def test_cart_add_api_rechecks_after_concurrent_insert(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        option_id = "11111111-1111-1111-1111-111111111111"
+        options.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": option_id, "product_id": "product-1", "stock": 5,
+        }]
+        carts.select.return_value.eq.return_value.eq.return_value.execute.side_effect = [
+            MagicMock(data=[]), MagicMock(data=[{"id": "cart-1", "quantity": 3}]),
+        ]
+        carts.upsert.return_value.execute.return_value.data = []
+        carts.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"id": "cart-1"}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.post("/cart/add", json={"option_id": option_id, "quantity": 2},
+                                        headers={"X-CSRF-Token": token})
+        self.assertEqual(response.status_code, 200)
+        carts.upsert.assert_called_once()
+        carts.update.assert_called_once_with({"quantity": 5})
+        self.assertEqual(options.select.return_value.eq.return_value.execute.call_count, 2)
+
+    def test_cart_add_api_preserves_existing_cart_limit(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        option_id = "11111111-1111-1111-1111-111111111111"
+        options.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": option_id, "product_id": "product-1", "stock": 100,
+        }]
+        carts.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+        carts.upsert.return_value.execute.return_value.data = [{"id": "cart-1"}]
+        headers = {"X-CSRF-Token": token}
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            rejected = self.client.post("/cart/add", json={"option_id": option_id, "quantity": 100}, headers=headers)
+            self.assertEqual(rejected.status_code, 400)
+            self.assertIn("최대 99개", rejected.get_json()["message"])
+            carts.upsert.assert_not_called()
+            accepted = self.client.post("/cart/add", json={"option_id": option_id, "quantity": 99}, headers=headers)
+            self.assertEqual(accepted.status_code, 200)
+
+    def test_cart_add_api_reports_conflicts_and_database_errors(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        option_id = "11111111-1111-1111-1111-111111111111"
+        options.select.return_value.eq.return_value.execute.return_value.data = [{
+            "id": option_id, "product_id": "product-1", "stock": 5,
+        }]
+        carts.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"id": "cart-1", "quantity": 1}]
+        carts.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+        data, headers = {"option_id": option_id, "quantity": 1}, {"X-CSRF-Token": token}
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            with self.assertLogs(self.app.logger, level="WARNING"):
+                response = self.client.post("/cart/add", json=data, headers=headers)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(carts.update.call_count, 3)
+            options.select.return_value.eq.return_value.execute.side_effect = httpx.ConnectError("fake-access-token")
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.client.post("/cart/add", json=data, headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("장바구니를 확인해 주세요", response.get_json()["message"])
+            self.assertNotIn("fake-access-token", str(logs.output))
+
+    def test_cart_patch_requires_login_and_csrf(self):
+        path = "/cart/11111111-1111-1111-1111-111111111111"
+        self.assertEqual(self.client.patch(path, json={"quantity": 1}).location,
+                         "/auth/login?error=login_required")
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            self.assertEqual(self.client.patch(path, json={"quantity": 1}).status_code, 400)
+        user_client.table.assert_not_called()
+
+    def test_cart_patch_updates_owned_item_and_returns_subtotal(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        carts = user_client.table.return_value
+        cart_id = "11111111-1111-1111-1111-111111111111"
+        item = {
+            "id": cart_id, "quantity": 1,
+            "product": {"price": 10000, "sale_price": 0},
+            "option": {"stock": 3, "additional_price": 500},
+        }
+        selected = carts.select.return_value.eq.return_value.eq.return_value.execute
+        selected.return_value.data = [item]
+        changed = carts.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute
+        changed.return_value.data = [{"id": cart_id}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.patch(f"/cart/{cart_id}", json={
+                "quantity": 3, "profile_id": "other",
+            }, headers={"X-CSRF-Token": token})
+            self.assertEqual(response.get_json(), {"success": True, "subtotal": 1500})
+            item["product"]["sale_price"] = None
+            response = self.client.patch(f"/cart/{cart_id}", data={
+                "quantity": "2", "csrf_token": token,
+            })
+            self.assertEqual(response.get_json(), {"success": True, "subtotal": 21000})
+        carts.select.return_value.eq.assert_called_with("id", cart_id)
+        carts.select.return_value.eq.return_value.eq.assert_called_with("profile_id", "user-1")
+        carts.update.assert_called_with({"quantity": 2})
+        carts.update.return_value.eq.assert_called_with("id", cart_id)
+        carts.update.return_value.eq.return_value.eq.assert_called_with("profile_id", "user-1")
+        carts.update.return_value.eq.return_value.eq.return_value.eq.assert_called_with("quantity", 1)
+
+    def test_cart_patch_rejects_invalid_unowned_and_out_of_stock(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        carts = user_client.table.return_value
+        selected = carts.select.return_value.eq.return_value.eq.return_value.execute
+        cart_id = "11111111-1111-1111-1111-111111111111"
+        path, headers = f"/cart/{cart_id}", {"X-CSRF-Token": token}
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            for value in (0, -1, 1.5, True, None, "1.5"):
+                self.assertEqual(self.client.patch(path, json={"quantity": value}, headers=headers).status_code, 400)
+            self.assertEqual(self.client.patch(path, json=[], headers=headers).status_code, 400)
+            selected.return_value.data = []
+            self.assertEqual(self.client.patch(path, json={"quantity": 1}, headers=headers).status_code, 404)
+            selected.return_value.data = [{
+                "id": cart_id, "quantity": 1, "product": {"price": 100, "sale_price": None},
+                "option": {"stock": 2, "additional_price": 0},
+            }]
+            response = self.client.patch(path, json={"quantity": 3}, headers=headers)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.get_json()["message"], "재고가 부족합니다(현재 2개)")
+            selected.return_value.data[0]["option"]["stock"] = 100
+            self.assertEqual(self.client.patch(path, json={"quantity": 100}, headers=headers).status_code, 400)
+            selected.return_value.data[0]["product"] = None
+            self.assertEqual(self.client.patch(path, json={"quantity": 1}, headers=headers).status_code, 409)
+        carts.update.assert_not_called()
+
+    def test_cart_patch_reports_concurrent_change_and_database_failure(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        carts = user_client.table.return_value
+        carts.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{
+            "id": "11111111-1111-1111-1111-111111111111", "quantity": 1,
+            "product": {"price": 100, "sale_price": None},
+            "option": {"stock": 3, "additional_price": 0},
+        }]
+        changed = carts.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute
+        changed.return_value.data = []
+        path = "/cart/11111111-1111-1111-1111-111111111111"
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.patch(path, json={"quantity": 2}, headers={"X-CSRF-Token": token})
+            self.assertEqual(response.status_code, 409)
+            changed.side_effect = httpx.ConnectError("fake-access-token")
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.client.patch(path, json={"quantity": 2}, headers={"X-CSRF-Token": token})
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("fake-access-token", str(logs.output))
+
     def test_add_to_cart_uses_selected_option_and_user_identity(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
@@ -264,8 +522,11 @@ class StoreTestCase(unittest.TestCase):
         options = MagicMock()
         carts = MagicMock()
         user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
-        options.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"stock": 2}]
+        options.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{
+            "stock": 2, "product_id": "98a7f391-5080-4e96-96aa-aa9237207d7d",
+        }]
         carts.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+        carts.upsert.return_value.execute.return_value.data = [{"id": "cart-1"}]
         product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
         option_id = "11111111-1111-1111-1111-111111111111"
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
@@ -274,10 +535,10 @@ class StoreTestCase(unittest.TestCase):
                 "csrf_token": token, "option_id": option_id,
             })
         self.assertEqual(response.location, "/")
-        carts.insert.assert_called_once_with({
+        carts.upsert.assert_called_once_with({
             "profile_id": "user-1", "product_id": product_id,
             "option_id": option_id, "quantity": 1,
-        })
+        }, on_conflict="profile_id,option_id", ignore_duplicates=True)
 
     def test_add_to_cart_checks_requested_and_existing_quantities_against_stock(self):
         token = self.csrf_token()
@@ -286,7 +547,10 @@ class StoreTestCase(unittest.TestCase):
             store_session["auth_session_id"] = "valid-session"
         user_client, options, carts = MagicMock(), MagicMock(), MagicMock()
         user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
-        options.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"stock": 4}]
+        options.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{
+            "stock": 4, "product_id": "98a7f391-5080-4e96-96aa-aa9237207d7d",
+        }]
+        carts.upsert.return_value.execute.return_value.data = [{"id": "cart-1"}]
         cart_query = carts.select.return_value.eq.return_value.eq.return_value.execute
         cart_query.return_value.data = []
         product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
@@ -296,15 +560,15 @@ class StoreTestCase(unittest.TestCase):
             data = {"csrf_token": token, "option_id": option_id, "quantity": "3", "source": "detail"}
             response = self.client.post(f"/cart/add/{product_id}", data=data)
             self.assertEqual(response.location, f"/products/{product_id}")
-            self.assertEqual(carts.insert.call_args.args[0]["quantity"], 3)
-            carts.insert.reset_mock()
+            self.assertEqual(carts.upsert.call_args.args[0]["quantity"], 3)
+            carts.upsert.reset_mock()
             self.client.post(f"/cart/add/{product_id}", data={**data, "quantity": "5"})
-            carts.insert.assert_not_called()
+            carts.upsert.assert_not_called()
             cart_query.return_value.data = [{"id": "cart-1", "quantity": 2}]
             self.client.post(f"/cart/add/{product_id}", data=data)
             carts.update.assert_not_called()
-            carts.insert.assert_not_called()
-            carts.update.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"id": "cart-1"}]
+            carts.upsert.assert_not_called()
+            carts.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"id": "cart-1"}]
             self.client.post(f"/cart/add/{product_id}", data={**data, "quantity": "2"})
             carts.update.assert_called_once_with({"quantity": 4})
             for value in ("0", "11", "-1", "1.5"):

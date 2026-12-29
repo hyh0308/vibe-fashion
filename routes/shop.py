@@ -1,6 +1,7 @@
 import hmac
 import secrets
 import sqlite3
+from collections.abc import Mapping
 from decimal import Decimal
 from uuid import UUID
 
@@ -72,11 +73,15 @@ PRODUCTS = [
 @shop.before_app_request
 def protect_forms():
     """POST 요청에 세션별 CSRF 토큰이 있는지 확인합니다."""
-    if request.method == "POST":
-        submitted_token = request.form.get("csrf_token", "")
-        saved_token = session.get("csrf_token", "")
-        if not saved_token or not hmac.compare_digest(submitted_token, saved_token):
+    if request.method == "POST" and request.endpoint != "shop.add_to_cart_api":
+        if not valid_csrf_token():
             abort(400, description="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요.")
+
+
+def valid_csrf_token():
+    submitted_token = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token", "")
+    saved_token = session.get("csrf_token", "")
+    return bool(saved_token and submitted_token.isascii() and hmac.compare_digest(submitted_token, saved_token))
 
 
 @shop.after_request
@@ -206,6 +211,93 @@ def product_options(product_id):
     ])
 
 
+def add_cart_option(client, user_id, option_id, requested_quantity, product_id=None):
+    # 동시 요청으로 장바구니가 바뀌면 재고와 수량을 다시 확인합니다.
+    for _ in range(3):
+        query = client.table("product_options").select("id,product_id,stock").eq("id", option_id)
+        if product_id is not None:
+            query = query.eq("product_id", str(product_id))
+        options = query.execute().data
+        if not options:
+            return "missing", None
+        option = options[0]
+        stock = option["stock"]
+        if requested_quantity > stock:
+            return "stock", stock
+        rows = client.table("carts").select("id,quantity").eq(
+            "profile_id", user_id
+        ).eq("option_id", option_id).execute().data
+        quantity = (rows[0]["quantity"] if rows else 0) + requested_quantity
+        if quantity > stock:
+            return "stock", stock
+        if quantity > 99:
+            return "limit", None
+        if rows:
+            changed = client.table("carts").update({"quantity": quantity}).eq(
+                "id", rows[0]["id"]
+            ).eq("profile_id", user_id).eq("quantity", rows[0]["quantity"]).execute().data
+        else:
+            changed = client.table("carts").upsert({
+                "profile_id": user_id, "product_id": option["product_id"],
+                "option_id": option_id, "quantity": requested_quantity,
+            }, on_conflict="profile_id,option_id", ignore_duplicates=True).execute().data
+        if changed:
+            return "ok", None
+    return "conflict", None
+
+
+def parse_cart_quantity(quantity):
+    if isinstance(quantity, bool) or not isinstance(quantity, (str, int)):
+        raise ValueError
+    quantity_text = str(quantity).strip()
+    if not quantity_text.isascii() or not quantity_text.isdecimal():
+        raise ValueError
+    quantity = int(quantity_text)
+    if quantity < 1:
+        raise ValueError
+    return quantity
+
+
+@shop.post("/cart/add")
+@login_required
+def add_to_cart_api():
+    if not valid_csrf_token():
+        return jsonify(success=False, message="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요."), 400
+    data = request.get_json(silent=True) if request.is_json else request.form
+    if not isinstance(data, Mapping):
+        return jsonify(success=False, message="요청 내용을 확인해 주세요."), 400
+    option_id = data.get("option_id")
+    quantity = data.get("quantity")
+    try:
+        if not isinstance(option_id, str):
+            raise ValueError
+        option_id = str(UUID(option_id))
+        quantity = parse_cart_quantity(quantity)
+    except ValueError:
+        return jsonify(success=False, message="상품 옵션과 수량을 확인해 주세요."), 400
+
+    try:
+        result, stock = add_cart_option(
+            user_supabase_client(), session["user_id"], option_id, quantity
+        )
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("장바구니에 상품을 추가하지 못했습니다.")
+        return jsonify(success=False, message="장바구니 처리 결과를 확인하지 못했습니다. 장바구니를 확인해 주세요."), 503
+    if result == "stock":
+        return jsonify(success=False, message=f"재고가 부족합니다(현재 {stock}개)"), 409
+    if result == "missing":
+        return jsonify(success=False, message="상품 옵션을 찾을 수 없습니다."), 404
+    if result == "limit":
+        return jsonify(success=False, message="한 옵션은 장바구니에 최대 99개까지 담을 수 있습니다."), 400
+    if result == "conflict":
+        current_app.logger.warning("장바구니 동시 변경으로 추가하지 못했습니다.")
+        return jsonify(success=False, message="장바구니가 변경되었습니다. 다시 시도해 주세요."), 409
+    if result == "ok":
+        return jsonify(success=True, message="장바구니에 담겼습니다")
+    current_app.logger.error("장바구니 처리 결과가 유효하지 않습니다.")
+    return jsonify(success=False, message="장바구니를 변경하지 못했습니다. 다시 시도해 주세요."), 503
+
+
 @shop.post("/cart/add/<uuid:product_id>")
 @login_required
 def add_to_cart(product_id):
@@ -224,37 +316,25 @@ def add_to_cart(product_id):
     if not 1 <= requested_quantity <= 10:
         abort(400, description="수량은 1개부터 10개까지 선택해 주세요.")
     try:
-        client = user_supabase_client()
-        options = client.table("product_options").select("id,stock").eq(
-            "id", option_id
-        ).eq("product_id", str(product_id)).execute().data
-        if not options or options[0]["stock"] < 1:
-            flash("선택한 상품의 재고가 부족해요.", "error")
-            return redirect(destination)
-        user_id = session["user_id"]
-        rows = client.table("carts").select("id,quantity").eq(
-            "profile_id", user_id
-        ).eq("option_id", option_id).execute().data
-        quantity = (rows[0]["quantity"] if rows else 0) + requested_quantity
-        if quantity > min(options[0]["stock"], 99):
-            flash("선택한 상품의 재고가 부족해요.", "error")
-            return redirect(destination)
-        if rows:
-            changed = client.table("carts").update({"quantity": quantity}).eq(
-                "id", rows[0]["id"]
-            ).eq("quantity", rows[0]["quantity"]).execute().data
-            if not changed:
-                raise RuntimeError("장바구니가 변경되었습니다.")
-        else:
-            client.table("carts").insert({
-                "profile_id": user_id, "product_id": str(product_id),
-                "option_id": option_id, "quantity": requested_quantity,
-            }).execute()
-    except (APIError, httpx.HTTPError, RuntimeError):
+        result, _ = add_cart_option(
+            user_supabase_client(), session["user_id"], option_id, requested_quantity, product_id
+        )
+    except (APIError, httpx.HTTPError):
         current_app.logger.error("장바구니에 상품을 추가하지 못했습니다.")
-        flash("장바구니를 변경하지 못했습니다. 다시 시도해 주세요.", "error")
+        flash("장바구니 처리 결과를 확인하지 못했습니다. 장바구니를 확인해 주세요.", "error")
         return redirect(destination)
-    flash("상품을 장바구니에 담았어요.", "success")
+    if result in ("missing", "stock", "limit"):
+        flash("선택한 상품의 재고가 부족해요.", "error")
+        return redirect(destination)
+    if result == "conflict":
+        current_app.logger.warning("장바구니 동시 변경으로 추가하지 못했습니다.")
+        flash("장바구니가 변경되었습니다. 다시 시도해 주세요.", "error")
+        return redirect(destination)
+    if result == "ok":
+        flash("상품을 장바구니에 담았어요.", "success")
+    else:
+        current_app.logger.error("장바구니 처리 결과가 유효하지 않습니다.")
+        flash("장바구니를 변경하지 못했습니다. 다시 시도해 주세요.", "error")
     return redirect(destination)
 
 
@@ -268,6 +348,49 @@ def view_cart():
         items=items,
         total=sum(item["subtotal"] for item in items),
     )
+
+
+@shop.patch("/cart/<uuid:cart_id>")
+@login_required
+def update_cart_item_api(cart_id):
+    if not valid_csrf_token():
+        return jsonify(success=False, message="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요."), 400
+    data = request.get_json(silent=True) if request.is_json else request.form
+    try:
+        if not isinstance(data, Mapping):
+            raise ValueError
+        quantity = parse_cart_quantity(data.get("quantity"))
+    except ValueError:
+        return jsonify(success=False, message="수량을 확인해 주세요."), 400
+
+    try:
+        client = user_supabase_client()
+        rows = client.table("carts").select(
+            "id,quantity,product:products!carts_product_id_fkey(price,sale_price),"
+            "option:product_options!cart_option_product_fk(stock,additional_price)"
+        ).eq("id", str(cart_id)).eq("profile_id", session["user_id"]).execute().data
+        if not rows:
+            return jsonify(success=False, message="장바구니 상품을 찾을 수 없습니다."), 404
+        item = rows[0]
+        product, option = item["product"], item["option"]
+        if not product or not option:
+            return jsonify(success=False, message="판매 중지 상품은 수량을 변경할 수 없습니다."), 409
+        stock = option["stock"]
+        if quantity > stock:
+            return jsonify(success=False, message=f"재고가 부족합니다(현재 {stock}개)"), 409
+        if quantity > 99:
+            return jsonify(success=False, message="한 옵션은 장바구니에 최대 99개까지 담을 수 있습니다."), 400
+        price = product["sale_price"] if product["sale_price"] is not None else product["price"]
+        subtotal = (price + option["additional_price"]) * quantity
+        changed = client.table("carts").update({"quantity": quantity}).eq(
+            "id", str(cart_id)
+        ).eq("profile_id", session["user_id"]).eq("quantity", item["quantity"]).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("장바구니 수량을 변경하지 못했습니다.")
+        return jsonify(success=False, message="장바구니 처리 결과를 확인하지 못했습니다. 장바구니를 확인해 주세요."), 503
+    if not changed:
+        return jsonify(success=False, message="장바구니가 변경되었습니다. 다시 시도해 주세요."), 409
+    return jsonify(success=True, subtotal=subtotal)
 
 
 @shop.post("/cart/update")
