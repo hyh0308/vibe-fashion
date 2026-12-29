@@ -36,6 +36,8 @@ def create_app(test_config=None):
         or str(Path(app.instance_path) / "vibe-fashion.sqlite"),
         SUPABASE_URL=os.environ.get("SUPABASE_URL", ""),
         SUPABASE_PUBLISHABLE_KEY=os.environ.get("SUPABASE_PUBLISHABLE_KEY", ""),
+        CHECKOUT_TEST_SUPABASE_URL=os.environ.get("CHECKOUT_TEST_SUPABASE_URL", ""),
+        CHECKOUT_PRODUCTION_SUPABASE_URL=os.environ.get("CHECKOUT_PRODUCTION_SUPABASE_URL", ""),
         SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
         AUTH_SESSION_DIR=os.getenv("AUTH_SESSION_DIR")
         or (

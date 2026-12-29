@@ -22,6 +22,8 @@ class StoreTestCase(unittest.TestCase):
                 "DATABASE": str(self.database),
                 "SUPABASE_URL": "https://example.supabase.co",
                 "SUPABASE_PUBLISHABLE_KEY": "test-publishable-key",
+                "CHECKOUT_TEST_SUPABASE_URL": "https://example.supabase.co",
+                "CHECKOUT_PRODUCTION_SUPABASE_URL": "https://production.supabase.co",
                 "AUTH_SESSION_DIR": str(Path(self.temp_dir.name) / "sessions"),
             }
         )
@@ -265,6 +267,8 @@ class StoreTestCase(unittest.TestCase):
             self.assertRegex(page, r'id="cart-checkout"[^>]*disabled')
             self.assertIn('action="/order/checkout"', page)
             self.assertEqual(self.client.get("/order/checkout").location, "/cart")
+            with self.client.session_transaction() as store_session:
+                self.assertIn(["error", "품절된 상품이 있어 주문할 수 없습니다"], store_session["_flashes"])
             self.assertEqual(self.client.post("/order/checkout", data={
                 "csrf_token": token, "name": "홍길동", "phone": "123", "address": "서울",
             }).location, "/cart")
@@ -289,7 +293,16 @@ class StoreTestCase(unittest.TestCase):
     def test_cart_and_checkout_require_login(self):
         self.assertEqual(self.client.get("/cart").location, "/auth/login?error=login_required")
         self.assertEqual(self.client.get("/checkout").location, "/auth/login?error=login_required")
+        self.assertEqual(self.client.get("/order/checkout").location, "/auth/login?error=login_required")
         self.assertEqual(self.client.get("/order/example").location, "/auth/login?error=login_required")
+
+    def test_checkout_redirects_empty_cart(self):
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        with patch("routes.auth.user_supabase_client"), \
+             patch("routes.shop.get_cart_items", return_value=[]):
+            self.assertEqual(self.client.get("/order/checkout").location, "/cart")
 
     def test_cart_add_api_requires_login_before_csrf(self):
         response = self.client.post("/cart/add", json={"option_id": "missing", "quantity": 1})
@@ -665,14 +678,78 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.get_cart_items", return_value=items):
             response = self.client.post("/checkout", data={
                 "csrf_token": token, "name": "홍길동",
-                "phone": "010-1234-5678", "address": "서울시 마포구",
+                "phone": "010-1234-5678", "address": "서울시 마포구", "memo": "문 앞에 놓아 주세요",
             })
         self.assertEqual(response.location, "/order/order-123")
         user_client.rpc.assert_called_once_with("checkout_cart", {
-            "recipient": "홍길동", "phone": "010-1234-5678", "address": "서울시 마포구",
+            "recipient": "홍길동", "phone": "010-1234-5678",
+            "address": "서울시 마포구", "memo": "문 앞에 놓아 주세요",
         })
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+    def test_checkout_form_and_validation(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.execute.return_value.data = []
+        items = [{
+            "name": "티셔츠", "color": "블랙", "size": "M", "price": 20000,
+            "quantity": 2, "subtotal": 40000, "stock": 3,
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items):
+            page = self.client.get("/order/checkout").get_data(as_text=True)
+            for text in ("블랙 / M", "40,000원", "3,000원", "43,000원", "배송 메모", "결제하기"):
+                self.assertIn(text, page)
+            self.assertIn('pattern="010-[0-9]{4}-[0-9]{4}"', page)
+            self.assertIn('minlength="5"', page)
+            data = {
+                "csrf_token": token, "name": "홍길동", "phone": "010-1234-5678",
+                "address": "서울시 마포구", "memo": "메모",
+            }
+            for overrides in (
+                {"name": " "}, {"phone": "01012345678"}, {"phone": "011-1234-5678"},
+                {"phone": "010-1234-56789"}, {"address": " 1234 "}, {"memo": "a" * 501},
+            ):
+                response = self.client.post("/order/checkout", data={**data, **overrides})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("메모", response.get_data(as_text=True))
+            user_client.rpc.assert_not_called()
+
+    def test_checkout_blocks_payment_without_separate_test_database(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.execute.return_value.data = []
+        items = [{
+            "name": "티셔츠", "color": "블랙", "size": "M", "price": 20000,
+            "quantity": 1, "subtotal": 20000, "stock": 3,
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items):
+            for test_url, production_url in (
+                ("", "https://production.supabase.co"),
+                ("https://example.supabase.co", "https://example.supabase.co"),
+                ("https://other.supabase.co", "https://production.supabase.co"),
+                ("https://example.supabase.co", ""),
+            ):
+                self.app.config["CHECKOUT_TEST_SUPABASE_URL"] = test_url
+                self.app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"] = production_url
+                page = self.client.get("/order/checkout").get_data(as_text=True)
+                self.assertRegex(page, r'id="checkout-submit"[^>]*disabled')
+                response = self.client.post("/order/checkout", data={
+                    "csrf_token": token, "name": "홍길동",
+                    "phone": "010-1234-5678", "address": "서울시 마포구",
+                })
+                self.assertEqual(response.status_code, 403)
+            user_client.rpc.assert_not_called()
 
     def test_uncertain_checkout_does_not_send_user_to_placeholder_orders(self):
         token = self.csrf_token()

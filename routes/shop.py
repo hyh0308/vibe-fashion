@@ -1,4 +1,5 @@
 import hmac
+import re
 import secrets
 import sqlite3
 from collections.abc import Mapping
@@ -480,38 +481,64 @@ def checkout():
         flash("판매가 중지된 상품을 장바구니에서 삭제해 주세요.", "error")
         return redirect(url_for("shop.view_cart"))
     if any(item["stock"] == 0 for item in items):
-        flash("품절된 상품을 삭제한 후 주문해 주세요.", "error")
+        flash("품절된 상품이 있어 주문할 수 없습니다", "error")
         return redirect(url_for("shop.view_cart"))
 
     subtotal = sum(item["subtotal"] for item in items)
     total = subtotal + (0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE)
+    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].rstrip("/")
+    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].rstrip("/")
+    current_url = current_app.config["SUPABASE_URL"].rstrip("/")
+    payment_enabled = bool(
+        test_url and production_url and test_url != production_url and current_url == test_url
+    )
 
     if request.method == "POST":
+        if not payment_enabled:
+            flash("더미 결제는 별도 테스트 환경에서만 이용할 수 있습니다.", "error")
+            return render_template(
+                "checkout.html", items=items, subtotal=subtotal, total=total,
+                payment_enabled=payment_enabled,
+            ), 403
         name = request.form.get("name", "").strip()
         phone = request.form.get("phone", "").strip()
         address = request.form.get("address", "").strip()
+        memo = request.form.get("memo", "").strip()
 
-        if not name or not phone or not address:
-            flash("받으실 분, 연락처, 배송지를 모두 입력해 주세요.", "error")
-            return render_template("checkout.html", items=items, total=total)
+        if not name or len(name) > 200:
+            flash("수령인 이름을 확인해 주세요.", "error")
+        elif not re.fullmatch(r"010-[0-9]{4}-[0-9]{4}", phone):
+            flash("휴대폰 번호는 010-0000-0000 형식으로 입력해 주세요.", "error")
+        elif not 5 <= len(address) <= 2000:
+            flash("배송 주소는 5자 이상 입력해 주세요.", "error")
+        elif len(memo) > 500:
+            flash("배송 메모는 500자 이내로 입력해 주세요.", "error")
+        else:
+            try:
+                reference = user_supabase_client().rpc("checkout_cart", {
+                    "recipient": name, "phone": phone, "address": address, "memo": memo,
+                }).execute().data
+                if not isinstance(reference, str) or not reference:
+                    raise RuntimeError("주문 결과가 없습니다.")
+            except APIError:
+                current_app.logger.error("주문을 처리하지 못했습니다.")
+                flash("주문을 처리하지 못했습니다. 재고와 장바구니를 확인해 주세요.", "error")
+                return redirect(url_for("shop.view_cart"))
+            except (httpx.HTTPError, RuntimeError):
+                current_app.logger.error("주문 결과를 확인하지 못했습니다.")
+                flash("주문이 접수되었을 수 있습니다. 중복 주문을 방지하려면 다시 시도하지 말고 관리자에게 문의해 주세요.", "error")
+                return redirect(url_for("shop.view_cart"))
+            return redirect(url_for("shop.order_complete", reference=reference))
 
-        try:
-            reference = user_supabase_client().rpc("checkout_cart", {
-                "recipient": name, "phone": phone, "address": address,
-            }).execute().data
-            if not isinstance(reference, str) or not reference:
-                raise RuntimeError("주문 결과가 없습니다.")
-        except APIError:
-            current_app.logger.error("주문을 처리하지 못했습니다.")
-            flash("주문을 처리하지 못했습니다. 재고와 장바구니를 확인해 주세요.", "error")
-            return redirect(url_for("shop.view_cart"))
-        except (httpx.HTTPError, RuntimeError):
-            current_app.logger.error("주문 결과를 확인하지 못했습니다.")
-            flash("주문이 접수되었을 수 있습니다. 중복 주문을 방지하려면 다시 시도하지 말고 관리자에게 문의해 주세요.", "error")
-            return redirect(url_for("shop.view_cart"))
-        return redirect(url_for("shop.order_complete", reference=reference))
+        return render_template(
+            "checkout.html", items=items, subtotal=subtotal, total=total,
+            payment_enabled=payment_enabled,
+        ), 400
 
-    return render_template("checkout.html", items=items, total=total)
+    return render_template(
+        "checkout.html", items=items, subtotal=subtotal, total=total,
+        payment_enabled=payment_enabled,
+    )
 
 
 @shop.get("/order/<reference>")
