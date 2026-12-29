@@ -10,7 +10,7 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-echo Starting VIBE-FASHION at http://127.0.0.1:5000/
+echo Starting VIBE-FASHION at http://localhost:5000/
 echo Press Ctrl+C to stop the server.
 ".venv\Scripts\python.exe" "app.py"
 if errorlevel 1 (

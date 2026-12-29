@@ -256,6 +256,25 @@ class AuthTestCase(unittest.TestCase):
         self.assert_no_tokens_in_session()
         self.assertEqual(self.client.get("/mypage").status_code, 200)
 
+    def test_kakao_uses_localhost_callback_by_default(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("app.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+                app = create_app({
+                    "TESTING": True,
+                    "SECRET_KEY": "test-key",
+                    "DATABASE": str(Path(temp_dir) / "test.sqlite"),
+                    "SUPABASE_URL": "https://example.supabase.co",
+                    "SUPABASE_PUBLISHABLE_KEY": "test-key",
+                    "AUTH_SESSION_DIR": str(Path(temp_dir) / "sessions"),
+                })
+
+            response = app.test_client().get("/auth/kakao")
+            query = parse_qs(urlsplit(response.location).query)
+            self.assertEqual(
+                query["redirect_to"],
+                ["http://localhost:5000/auth/callback"],
+            )
+
     def test_callback_requires_verifier_and_handles_exchange_failure(self):
         self.assertEqual(
             self.client.get("/auth/callback?code=fake-code").location,

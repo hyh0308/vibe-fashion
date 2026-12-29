@@ -50,6 +50,8 @@ python -m unittest discover -s tests -v
 `.env`에 `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, 고정된 `SECRET_KEY`,
 `SITE_URL`을 설정하세요. `SITE_URL` 기본값은 `http://localhost:5000`입니다.
 운영 환경에서는 HTTPS 주소와 안전한 비밀키를 사용하세요.
+로컬에서는 시작 스크립트가 안내하는 `http://localhost:5000` 주소로 접속하세요.
+`127.0.0.1`로 접속하면 OAuth 콜백의 브라우저 세션과 달라 로그인이 실패할 수 있습니다.
 
 Supabase Auth에서 이메일 가입과 이메일 확인을 활성화하고 이메일 템플릿의 기본
 `{{ .ConfirmationURL }}`을 사용하세요. Supabase Site URL을 `SITE_URL`과 동일하게
