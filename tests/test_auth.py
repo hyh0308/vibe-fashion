@@ -15,7 +15,7 @@ from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
 from app import RedactingRequestHandler, create_app
-from routes.auth import FileSessionStore, get_orders, get_profile, user_supabase_client
+from routes.auth import FileSessionStore, get_orders, get_profile, get_refunds, user_supabase_client
 
 
 class AuthTestCase(unittest.TestCase):
@@ -72,6 +72,9 @@ class AuthTestCase(unittest.TestCase):
         orders_patcher = patch("routes.auth.get_orders", return_value=[])
         orders_patcher.start()
         self.addCleanup(orders_patcher.stop)
+        refunds_patcher = patch("routes.auth.get_refunds", return_value=[])
+        refunds_patcher.start()
+        self.addCleanup(refunds_patcher.stop)
 
     def post(self, url, **data):
         self.client.get("/auth/login")
@@ -533,6 +536,89 @@ class AuthTestCase(unittest.TestCase):
                 self.assertEqual(response.status_code, 503)
                 self.assertIn("주문 내역을 불러오지 못했습니다".encode(), response.data)
                 self.assertNotIn("아직 주문 내역이 없습니다".encode(), response.data)
+
+    def test_refunds_query_is_scoped_joined_and_sorted(self):
+        client = Mock()
+        query = client.table.return_value.select.return_value
+        sorted_query = query.eq.return_value.order.return_value.order.return_value
+        sorted_query.range.return_value.execute.side_effect = [
+            SimpleNamespace(data=[{"id": str(index)} for index in range(500)]),
+            SimpleNamespace(data=[{"id": "last"}]),
+        ]
+        with self.app.test_request_context("/mypage"):
+            from flask import session
+            session["user_id"] = "user-1"
+            with patch("routes.auth.user_supabase_client", return_value=client):
+                self.assertEqual(len(get_refunds()), 501)
+        self.assertEqual(client.table.call_count, 2)
+        client.table.assert_called_with("refunds")
+        client.table.return_value.select.assert_called_with(
+            "id,created_at,amount,status,order:orders!refunds_order_id_fkey(order_number)"
+        )
+        query.eq.assert_called_with("profile_id", "user-1")
+        query.eq.return_value.order.assert_called_with("created_at", desc=True)
+        query.eq.return_value.order.return_value.order.assert_called_with("id", desc=True)
+        self.assertEqual(sorted_query.range.call_args_list[0].args, (0, 499))
+        self.assertEqual(sorted_query.range.call_args_list[1].args, (500, 999))
+
+    def test_mypage_displays_refund_history(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        refunds = [
+            {"created_at": "2026-12-29T10:00:00Z", "order": {"order_number": "ORDER-NEW"},
+             "amount": 43000, "status": "requested"},
+            {"created_at": "2026-12-28T10:00:00Z", "order": {"order_number": "ORDER-OLD"},
+             "amount": 0, "status": "approved"},
+            {"created_at": "2026-12-27T10:00:00Z", "order": {"order_number": "ORDER-REJECTED"},
+             "amount": 1000, "status": "rejected"},
+        ]
+        with patch("routes.auth.get_refunds", return_value=refunds):
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for text in ("2026-12-29T10:00:00Z", "ORDER-NEW", "43,000원", "ORDER-OLD", "0원"):
+            self.assertIn(text, html)
+        self.assertLess(html.index("ORDER-NEW"), html.index("ORDER-OLD"))
+        for badge in ('class="badge refund-status-requested">검토중',
+                      'class="badge text-bg-success">승인됨',
+                      'class="badge text-bg-secondary">반려됨'):
+            self.assertIn(badge, html)
+        self.assertNotIn("아직 환불 내역이 없습니다", html)
+
+    def test_mypage_reports_refund_errors_without_hiding_orders(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        order = {"id": "11111111-1111-4111-8111-111111111111", "order_number": "ORDER-1",
+                 "status": "paid", "created_at": "2026-12-29", "total_amount": 1000, "items": []}
+        failures = (
+            httpx.ConnectError("fake-access-token"),
+            [{"status": "unknown", "order": {"order_number": "ORDER-1"}}],
+            [{"status": "requested", "order": None}],
+        )
+        with patch("routes.auth.get_orders", return_value=[order]):
+            for failure in failures:
+                with self.subTest(failure=failure), self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    with patch("routes.auth.get_refunds",
+                               side_effect=failure if isinstance(failure, Exception) else None,
+                               return_value=failure):
+                        response = self.client.get("/mypage")
+                    html = response.get_data(as_text=True)
+                    self.assertEqual(response.status_code, 503)
+                    self.assertIn("환불 내역을 불러오지 못했습니다", html)
+                    self.assertNotIn("아직 환불 내역이 없습니다", html)
+                    self.assertIn("ORDER-1", html)
+                    self.assertNotIn("fake-access-token", str(logs.output))
+
+    def test_order_error_does_not_hide_refund_history(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        refunds = [{"status": "requested", "order": {"order_number": "ORDER-1"},
+                    "created_at": "2026-12-29", "amount": 1000}]
+        with patch("routes.auth.get_orders", side_effect=httpx.ConnectError("failure")), \
+             patch("routes.auth.get_refunds", return_value=refunds), \
+             self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("주문 내역을 불러오지 못했습니다".encode(), response.data)
+        self.assertIn("ORDER-1".encode(), response.data)
+        self.assertIn("검토중".encode(), response.data)
 
     def test_refund_request_checks_csrf_reason_and_rpc_result(self):
         order_id = "11111111-1111-4111-8111-111111111111"

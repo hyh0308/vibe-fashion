@@ -172,6 +172,11 @@ body {
 }
 
 .product-tag,
+.refund-status-requested {
+  color: #000;
+  background-color: #fd7e14;
+}
+
 .discount-badge {
   color: #fff;
   background: var(--vibe-coral);

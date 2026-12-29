@@ -113,7 +113,22 @@
     {% endif %}
   </section>
   <section class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
-    <p>아직 환불 내역이 없습니다.</p>
+    {% if refunds_error or refunds is not defined %}
+      <p class="text-danger" role="alert">환불 내역을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
+    {% elif not refunds %}
+      <p>아직 환불 내역이 없습니다.</p>
+    {% else %}
+      {% for refund in refunds %}
+        <article class="border rounded p-3 mb-3">
+          <div class="d-flex justify-content-between gap-2 flex-wrap mb-2">
+            <strong class="text-break">{{ refund['order']['order_number'] }}</strong>
+            <span class="badge {{ refund_status_badges[refund.status][1] }}">{{ refund_status_badges[refund.status][0] }}</span>
+          </div>
+          <p class="mb-1">신청일: {{ refund.created_at }}</p>
+          <p class="mb-0">환불 금액: {{ format_price(refund.amount) }}원</p>
+        </article>
+      {% endfor %}
+    {% endif %}
   </section>
 </div>
 {% endblock %}

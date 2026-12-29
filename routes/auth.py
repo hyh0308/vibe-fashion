@@ -41,6 +41,11 @@ MESSAGES = {
 
 AUTH_SESSION_TTL = 30 * 24 * 60 * 60
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+REFUND_STATUS_BADGES = {
+    "requested": ("검토중", "refund-status-requested"),
+    "approved": ("승인됨", "text-bg-success"),
+    "rejected": ("반려됨", "text-bg-secondary"),
+}
 
 
 class FileSessionStore:
@@ -625,20 +630,31 @@ def mypage():
     except (AuthError, httpx.HTTPError, RuntimeError):
         current_app.logger.error("계정의 인증 방식을 확인하지 못했습니다.")
         return render_template("auth/mypage.html", profile=profile, password_error=True), 503
+    orders_error = False
+    refunds_error = False
+    orders = refunds = None
     try:
         orders = get_orders()
         if any(order["status"] not in ORDER_STATUS_BADGES for order in orders):
             raise ValueError("알 수 없는 주문 상태")
     except (APIError, httpx.HTTPError, ValueError):
         current_app.logger.error("주문 내역을 조회하지 못했습니다.")
-        return render_template(
-            "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
-            orders_error=True,
-        ), 503
-    return render_template(
+        orders_error = True
+    try:
+        refunds = get_refunds()
+        if any(refund.get("status") not in REFUND_STATUS_BADGES or
+               not refund.get("order") or not refund["order"].get("order_number")
+               for refund in refunds):
+            raise ValueError("환불 상태 또는 주문 정보가 유효하지 않습니다.")
+    except (APIError, httpx.HTTPError, ValueError):
+        current_app.logger.error("환불 내역을 조회하지 못했습니다.")
+        refunds_error = True
+    response = render_template(
         "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
-        orders=orders, status_badges=ORDER_STATUS_BADGES,
+        orders=orders, status_badges=ORDER_STATUS_BADGES, orders_error=orders_error,
+        refunds=refunds, refund_status_badges=REFUND_STATUS_BADGES, refunds_error=refunds_error,
     )
+    return response, 503 if orders_error or refunds_error else 200
 
 
 def authenticated_user():
@@ -663,19 +679,31 @@ def get_profile():
 
 
 def get_orders():
+    return get_user_history(
+        "orders", "id,order_number,created_at,total_amount,status,"
+        "items:order_items(product_name,color,size,quantity,price)"
+    )
+
+
+def get_refunds():
+    return get_user_history(
+        "refunds", "id,created_at,amount,status,order:orders!refunds_order_id_fkey(order_number)"
+    )
+
+
+def get_user_history(table, columns):
     client = user_supabase_client()
-    orders = []
+    records = []
     page_size = 500
     while True:
-        page = client.table("orders").select(
-            "id,order_number,created_at,total_amount,status,"
-            "items:order_items(product_name,color,size,quantity,price)"
+        page = client.table(table).select(
+            columns
         ).eq("profile_id", session["user_id"]).order("created_at", desc=True).order(
             "id", desc=True
-        ).range(len(orders), len(orders) + page_size - 1).execute().data
-        orders.extend(page)
+        ).range(len(records), len(records) + page_size - 1).execute().data
+        records.extend(page)
         if len(page) < page_size:
-            return orders
+            return records
 
 
 @auth.post("/mypage/orders/<uuid:order_id>/refund")
