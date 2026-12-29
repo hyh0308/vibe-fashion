@@ -14,7 +14,7 @@ from postgrest.exceptions import APIError
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from flask import Blueprint, current_app, flash, g, redirect, render_template, request, session, url_for
+from flask import Blueprint, abort, current_app, flash, g, redirect, render_template, request, session, url_for
 from supabase import ClientOptions, create_client
 from supabase_auth import SyncSupportedStorage
 from supabase_auth.errors import AuthError
@@ -294,6 +294,7 @@ def user_supabase_client():
     key = current_app.config["SUPABASE_PUBLISHABLE_KEY"]
     if not url or not key:
         raise RuntimeError("Supabase URL 또는 publishable key가 설정되지 않았습니다.")
+    g.user_access_token = tokens["access_token"]
     g.user_supabase_client = create_client(
         url, key, options=ClientOptions(
             headers={"Authorization": f'Bearer {tokens["access_token"]}'},
@@ -617,7 +618,25 @@ def mypage():
         return render_template("auth/mypage.html", account_error=True), 503
     if not profile:
         current_app.logger.error("프로필 정보를 찾지 못했습니다.")
-    return render_template("auth/mypage.html", profile=profile)
+    try:
+        user = authenticated_user()
+    except (AuthError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("계정의 인증 방식을 확인하지 못했습니다.")
+        return render_template("auth/mypage.html", profile=profile, password_error=True), 503
+    return render_template("auth/mypage.html", profile=profile, can_change_password=has_email_identity(user))
+
+
+def authenticated_user():
+    result = supabase_client().auth.get_user(g.user_access_token)
+    if not result or not result.user or str(result.user.id) != session["user_id"]:
+        raise RuntimeError("인증된 사용자를 확인하지 못했습니다.")
+    if result.user.identities is None:
+        raise RuntimeError("인증 방식 정보를 확인하지 못했습니다.")
+    return result.user
+
+
+def has_email_identity(user):
+    return bool(user.email and any(identity.provider == "email" for identity in user.identities))
 
 
 def get_profile():
@@ -654,4 +673,68 @@ def update_profile():
         flash("프로필을 수정하지 못했습니다. 다시 시도해 주세요.", "error")
         return redirect(url_for("auth.mypage"))
     flash("내 정보를 수정했습니다.", "success")
+    return redirect(url_for("auth.mypage"))
+
+
+@auth.post("/mypage/change-password")
+@login_required
+def change_password():
+    try:
+        user = authenticated_user()
+    except (AuthError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("계정의 인증 방식을 확인하지 못했습니다.")
+        flash("비밀번호를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+    if not has_email_identity(user):
+        abort(403)
+
+    current_password = request.form.get("current_password", "")
+    new_password = request.form.get("new_password", "")
+    if not current_password or len(new_password) < 6:
+        flash(MESSAGES["invalid_input"], "error")
+        return redirect(url_for("auth.mypage"))
+    if new_password != request.form.get("password_confirm", ""):
+        flash(MESSAGES["password_mismatch"], "error")
+        return redirect(url_for("auth.mypage"))
+    client = supabase_client()
+    try:
+        result = client.auth.sign_in_with_password({"email": user.email, "password": current_password})
+        if not result.user or not result.session or str(result.user.id) != session["user_id"]:
+            raise RuntimeError("재인증된 사용자가 일치하지 않습니다.")
+    except AuthError as error:
+        if getattr(error, "code", None) == "invalid_credentials":
+            flash("현재 비밀번호가 일치하지 않습니다", "error")
+        else:
+            current_app.logger.error("비밀번호 변경을 위한 재인증에 실패했습니다.")
+            flash("비밀번호를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+    except (httpx.HTTPError, RuntimeError):
+        current_app.logger.error("비밀번호 변경을 위한 재인증에 실패했습니다.")
+        flash("비밀번호를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+
+    if new_password == current_password:
+        try:
+            client.auth.sign_out({"scope": "local"})
+        except (AuthError, httpx.HTTPError):
+            current_app.logger.error("임시 재인증 세션을 종료하지 못했습니다.")
+        flash("새로운 비밀번호가 현재 비밀번호와 동일합니다", "error")
+        return redirect(url_for("auth.mypage"))
+
+    try:
+        updated = client.auth.update_user({"password": new_password})
+        if not updated.user or str(updated.user.id) != session["user_id"]:
+            raise RuntimeError("비밀번호 변경 결과를 확인하지 못했습니다.")
+    except (AuthError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("비밀번호 변경 요청을 완료하지 못했습니다.")
+        flash("비밀번호 변경 결과를 확인하지 못했습니다. 다시 로그인하여 확인해 주세요.", "error")
+        return redirect(url_for("auth.mypage"))
+
+    try:
+        save_auth_session(result)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        current_app.logger.error("비밀번호 변경 후 인증 세션을 저장하지 못했습니다.")
+        session.clear()
+        return redirect(url_for("auth.login", success="password_reset"))
+    flash("비밀번호가 변경되었습니다", "success")
     return redirect(url_for("auth.mypage"))

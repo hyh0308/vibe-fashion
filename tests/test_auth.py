@@ -38,6 +38,10 @@ class AuthTestCase(unittest.TestCase):
             "id": "user-1", "app_metadata": {}, "user_metadata": {},
             "aud": "authenticated", "created_at": "2024-01-01T00:00:00Z",
             "email": "test@example.com",
+            "identities": [{
+                "id": "identity-1", "identity_id": "identity-1", "user_id": "user-1",
+                "identity_data": {}, "provider": "email", "created_at": "2024-01-01T00:00:00Z",
+            }],
         }
         self.auth_response = {
             "user": self.user, "access_token": "fake-access-token",
@@ -51,7 +55,7 @@ class AuthTestCase(unittest.TestCase):
             self.requests.append((method, path, kwargs))
             if self.error and (self.error_path is None or self.error_path == path):
                 raise self.error
-            if path == "signup" or (path == "user" and method == "PUT"):
+            if path == "signup" or path == "user":
                 return httpx.Response(200, json=self.user)
             if path == "recover":
                 return httpx.Response(200, json={})
@@ -340,6 +344,8 @@ class AuthTestCase(unittest.TestCase):
             "SECRET_KEY": "test-key",
             "DATABASE": str(Path(self.temp_dir.name) / "other.sqlite"),
             "AUTH_SESSION_DIR": str(self.session_dir),
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": "test-key",
         })
         other_client = other_app.test_client()
         other_client.set_cookie("session", self.client.get_cookie("session").value)
@@ -376,7 +382,7 @@ class AuthTestCase(unittest.TestCase):
         self.assertEqual(saved["access_token"], "new-access-token")
         self.assertEqual(saved["refresh_token"], "new-refresh-token")
         self.assertEqual(self.client.get("/mypage").status_code, 200)
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len([r for r in self.requests if r[1] == "token"]), 2)
 
     def test_refresh_failure_deletes_session_and_requests_login(self):
         self.auth_response["expires_at"] = int(time.time()) - 1
@@ -520,7 +526,9 @@ class AuthTestCase(unittest.TestCase):
         client = Mock()
         execute = client.table.return_value.update.return_value.eq.return_value.execute
         execute.return_value.data = []
-        with patch("routes.auth.user_supabase_client", return_value=client):
+        user = SimpleNamespace(email="test@example.com", identities=[SimpleNamespace(provider="email")])
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("routes.auth.authenticated_user", return_value=user):
             with self.assertLogs(self.app.logger, level="ERROR"):
                 response = self.post("/mypage/profile", full_name="이름", phone="010")
             self.assertIn("프로필을 수정하지 못했습니다".encode(), self.client.get(response.location).data)
@@ -529,6 +537,129 @@ class AuthTestCase(unittest.TestCase):
                 response = self.post("/mypage/profile", full_name="이름", phone="010")
             self.assertIn("프로필을 수정하지 못했습니다".encode(), self.client.get(response.location).data)
             self.assertNotIn("fake-access-token", str(logs.output))
+
+    def test_password_form_is_only_for_email_identity(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        html = self.client.get("/mypage").get_data(as_text=True)
+        self.assertIn('action="/mypage/change-password"', html)
+        self.assertLess(html.index('id="profile-panel"'), html.index('action="/mypage/change-password"'))
+        self.assertLess(html.index('action="/mypage/change-password"'), html.index('id="orders-panel"'))
+        for field in ("current_password", "new_password", "password_confirm"):
+            self.assertIn(f'name="{field}"', html)
+        for provider in ("azure", "kakao"):
+            with self.subTest(provider=provider):
+                self.user["identities"][0]["provider"] = provider
+                self.assertNotIn(b'action="/mypage/change-password"', self.client.get("/mypage").data)
+                response = self.post("/mypage/change-password", current_password="secret123",
+                                     new_password="new-secret", password_confirm="new-secret")
+                self.assertEqual(response.status_code, 403)
+        self.user["identities"].append({
+            "id": "identity-2", "identity_id": "identity-2", "user_id": "user-1",
+            "identity_data": {}, "provider": "email", "created_at": "2024-01-01T00:00:00Z",
+        })
+        self.assertIn(b'action="/mypage/change-password"', self.client.get("/mypage").data)
+
+    def test_password_change_requires_login_and_csrf(self):
+        self.assertEqual(self.post("/mypage/change-password").location,
+                         "/auth/login?error=login_required")
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.assertEqual(self.client.post("/mypage/change-password").status_code, 400)
+
+    def test_password_change_reauthenticates_and_uses_verified_user_session(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with self.client.session_transaction() as browser_session:
+            old_id = browser_session["auth_session_id"]
+        self.auth_response.update(access_token="reauth-access", refresh_token="reauth-refresh")
+        response = self.post("/mypage/change-password", current_password="secret123",
+                             new_password="new-secret", password_confirm="new-secret")
+        self.assertEqual(response.location, "/mypage")
+        get_user, reauth, update = self.requests[-3:]
+        self.assertEqual(get_user[1], "user")
+        self.assertEqual(get_user[2]["jwt"], "fake-access-token")
+        self.assertEqual(reauth[1], "token")
+        self.assertEqual(reauth[2]["body"]["email"], "test@example.com")
+        self.assertEqual(reauth[2]["body"]["password"], "secret123")
+        self.assertEqual(update[1], "user")
+        self.assertEqual(update[2]["jwt"], "reauth-access")
+        self.assertEqual(update[2]["body"], {"password": "new-secret"})
+        with self.client.session_transaction() as browser_session:
+            new_id = browser_session["auth_session_id"]
+            self.assertNotEqual(old_id, new_id)
+        with self.app.app_context():
+            saved = json.loads(FileSessionStore().get(new_id))
+            self.assertIsNone(FileSessionStore().get(old_id))
+        self.assertEqual(saved["access_token"], "reauth-access")
+        self.assertEqual(saved["refresh_token"], "reauth-refresh")
+        self.assertIn("비밀번호가 변경되었습니다".encode(), self.client.get(response.location).data)
+        self.assert_no_tokens_in_session()
+
+    def test_password_change_rejects_invalid_input_without_reauth(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        for current, new, confirm, message in (
+            ("secret123", "short", "short", "비밀번호는 6자 이상이어야 합니다"),
+            ("secret123", "new-secret", "different", "비밀번호가 서로 일치하지 않습니다"),
+        ):
+            with self.subTest(message=message):
+                self.requests.clear()
+                response = self.post("/mypage/change-password", current_password=current,
+                                     new_password=new, password_confirm=confirm)
+                self.assertIn(message.encode(), self.client.get(response.location).data)
+                self.assertFalse(any(path == "token" for _, path, _ in self.requests))
+
+    def test_password_change_rejects_same_password_after_verification(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with patch.object(SyncGoTrueClient, "sign_out") as sign_out:
+            response = self.post("/mypage/change-password", current_password="secret123",
+                                 new_password="secret123", password_confirm="secret123")
+        sign_out.assert_called_once_with({"scope": "local"})
+        self.assertIn("새로운 비밀번호가 현재 비밀번호와 동일합니다".encode(),
+                      self.client.get(response.location).data)
+        self.assertFalse(any(method == "PUT" and path == "user" for method, path, _ in self.requests))
+
+    def test_password_change_handles_wrong_password_and_server_error(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.error = AuthApiError("secret123 fake-access-token", 400, "invalid_credentials")
+        self.error_path = "token"
+        response = self.post("/mypage/change-password", current_password="secret123",
+                             new_password="new-secret", password_confirm="new-secret")
+        self.assertIn("현재 비밀번호가 일치하지 않습니다".encode(), self.client.get(response.location).data)
+        response = self.post("/mypage/change-password", current_password="wrong-password",
+                             new_password="wrong-password", password_confirm="wrong-password")
+        self.assertIn("현재 비밀번호가 일치하지 않습니다".encode(), self.client.get(response.location).data)
+        self.assertFalse(any(method == "PUT" and path == "user" for method, path, _ in self.requests))
+        self.error = None
+        with patch.object(SyncGoTrueClient, "update_user",
+                          side_effect=AuthApiError("new-secret fake-access-token", 500, "server_error")):
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.post("/mypage/change-password", current_password="secret123",
+                                     new_password="new-secret", password_confirm="new-secret")
+        self.assertIn("비밀번호 변경 결과를 확인하지 못했습니다".encode(), self.client.get(response.location).data)
+        self.assertNotIn("new-secret", str(logs.output))
+        self.assertNotIn("fake-access-token", str(logs.output))
+
+    def test_password_change_rejects_different_reauthenticated_user(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        other_user = SimpleNamespace(user=SimpleNamespace(id="user-2"), session=object())
+        with patch.object(SyncGoTrueClient, "sign_in_with_password", return_value=other_user), \
+             patch.object(SyncGoTrueClient, "update_user") as update:
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.post("/mypage/change-password", current_password="secret123",
+                                     new_password="new-secret", password_confirm="new-secret")
+        self.assertEqual(response.location, "/mypage")
+        update.assert_not_called()
+
+    def test_password_change_fails_closed_when_identity_is_unavailable(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.user["identities"] = None
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(b'action="/mypage/change-password"', response.data)
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.post("/mypage/change-password", current_password="secret123",
+                                 new_password="new-secret", password_confirm="new-secret")
+        self.assertEqual(response.location, "/mypage")
+        self.assertFalse(any(method == "PUT" and path == "user" for method, path, _ in self.requests))
 
     def test_expired_browser_session_requires_login(self):
         self.post("/auth/login", email="test@example.com", password="secret123")

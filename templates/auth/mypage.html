@@ -38,6 +38,29 @@
         <button class="btn btn-dark" type="submit">저장</button>
       </form>
     {% endif %}
+    {% if password_error %}
+      <div class="alert alert-danger mt-4" role="alert">계정의 인증 방식을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.</div>
+    {% elif can_change_password %}
+      <section class="mt-4" aria-labelledby="change-password-heading">
+        <h2 class="h5" id="change-password-heading">비밀번호 변경</h2>
+        <form method="post" action="{{ url_for('auth.change_password') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="mb-3">
+            <label class="form-label" for="current_password">현재 비밀번호</label>
+            <input class="form-control" id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="new_password">새 비밀번호</label>
+            <input class="form-control" id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="6" required>
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="password_confirm">새 비밀번호 확인</label>
+            <input class="form-control" id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="6" required>
+          </div>
+          <button class="btn btn-dark" type="submit">비밀번호 변경</button>
+        </form>
+      </section>
+    {% endif %}
     <form class="mt-4" method="post" action="{{ url_for('auth.logout') }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button class="btn btn-outline-dark" type="submit">로그아웃</button>
