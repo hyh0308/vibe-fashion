@@ -513,6 +513,45 @@ class StoreTestCase(unittest.TestCase):
             self.assertEqual(response.status_code, 503)
             self.assertNotIn("fake-access-token", str(logs.output))
 
+    def test_cart_delete_requires_login_and_csrf(self):
+        path = "/cart/11111111-1111-1111-1111-111111111111"
+        self.assertEqual(self.client.delete(path).location, "/auth/login?error=login_required")
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            self.assertEqual(self.client.delete(path).status_code, 400)
+        user_client.table.assert_not_called()
+
+    def test_cart_delete_filters_by_owner_and_reports_missing_item(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        query = user_client.table.return_value.delete.return_value
+        execution = query.eq.return_value.eq.return_value.execute
+        cart_id = "11111111-1111-1111-1111-111111111111"
+        execution.return_value.data = [{"id": cart_id}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.delete(f"/cart/{cart_id}", headers={"X-CSRF-Token": token})
+            self.assertEqual(response.get_json(), {"success": True})
+            execution.return_value.data = []
+            response = self.client.delete(f"/cart/{cart_id}", headers={"X-CSRF-Token": token})
+            self.assertEqual(response.status_code, 404)
+            self.assertFalse(response.get_json()["success"])
+            execution.side_effect = httpx.ConnectError("fake-access-token")
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.client.delete(f"/cart/{cart_id}", headers={"X-CSRF-Token": token})
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("fake-access-token", str(logs.output))
+        user_client.table.assert_called_with("carts")
+        query.eq.assert_called_with("id", cart_id)
+        query.eq.return_value.eq.assert_called_with("profile_id", "user-1")
+
     def test_add_to_cart_uses_selected_option_and_user_identity(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:

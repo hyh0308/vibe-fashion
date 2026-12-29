@@ -108,6 +108,7 @@ def add_template_helpers():
         "csrf_token": session["csrf_token"],
         "cart_count": cart_count,
         "format_price": lambda value: f"{value:,}",
+        "free_shipping_threshold": FREE_SHIPPING_THRESHOLD,
         "shipping_fee": lambda subtotal: (
             0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE
         ),
@@ -434,9 +435,7 @@ def update_cart():
 def remove_from_cart(cart_id):
     """장바구니에서 상품 하나를 삭제합니다."""
     try:
-        rows = user_supabase_client().table("carts").delete().eq(
-            "id", str(cart_id)
-        ).eq("profile_id", session["user_id"]).execute().data
+        rows = delete_cart_item(cart_id)
         if not rows:
             raise RuntimeError("장바구니 상품을 찾을 수 없습니다.")
     except (APIError, httpx.HTTPError, RuntimeError):
@@ -445,6 +444,27 @@ def remove_from_cart(cart_id):
         return redirect(url_for("shop.view_cart"))
     flash("상품을 장바구니에서 삭제했어요.", "success")
     return redirect(url_for("shop.view_cart"))
+
+
+def delete_cart_item(cart_id):
+    return user_supabase_client().table("carts").delete().eq(
+        "id", str(cart_id)
+    ).eq("profile_id", session["user_id"]).execute().data
+
+
+@shop.delete("/cart/<uuid:cart_id>")
+@login_required
+def delete_cart_item_api(cart_id):
+    if not valid_csrf_token():
+        return jsonify(success=False, message="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요."), 400
+    try:
+        rows = delete_cart_item(cart_id)
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("장바구니 상품을 삭제하지 못했습니다.")
+        return jsonify(success=False, message="삭제 결과를 확인하지 못했습니다. 장바구니를 새로고침해 확인해 주세요."), 503
+    if not rows:
+        return jsonify(success=False, message="장바구니 상품을 찾을 수 없습니다."), 404
+    return jsonify(success=True)
 
 
 @shop.route("/checkout", methods=["GET", "POST"])
