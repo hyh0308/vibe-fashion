@@ -38,6 +38,7 @@ def create_app(test_config=None):
         SUPABASE_PUBLISHABLE_KEY=os.environ.get("SUPABASE_PUBLISHABLE_KEY", ""),
         CHECKOUT_TEST_SUPABASE_URL=os.environ.get("CHECKOUT_TEST_SUPABASE_URL", ""),
         CHECKOUT_PRODUCTION_SUPABASE_URL=os.environ.get("CHECKOUT_PRODUCTION_SUPABASE_URL", ""),
+        CHECKOUT_TEST_SECRET_KEY=os.environ.get("CHECKOUT_TEST_SECRET_KEY", ""),
         SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
         AUTH_SESSION_DIR=os.getenv("AUTH_SESSION_DIR")
         or (

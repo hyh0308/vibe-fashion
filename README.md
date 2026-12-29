@@ -104,12 +104,16 @@ Callback URL을 등록하세요.
 더미 결제는 별도 테스트 Supabase DB에서만 사용할 수 있습니다. 테스트 DB에 필요한
 기본 테이블과 데이터를 준비하고 `supabase/migrations/202612290001_checkout.sql`,
 `supabase/migrations/202612290002_checkout_memo.sql`,
-`supabase/migrations/202612290003_create_pending_order.sql`을 순서대로 적용하세요.
-마지막 변경은 테스트 DB에만 사용자 JWT와 RLS를 적용한 pending 주문 생성 권한을
-추가합니다. 운영 DB에는 적용하지 마세요.
+`supabase/migrations/202612290003_create_pending_order.sql`,
+`supabase/migrations/202612290004_test_payment_guard.sql`,
+`supabase/migrations/202612290005_disable_legacy_checkout.sql`을 순서대로 적용하세요.
+이 마이그레이션은 테스트 DB 전용입니다. 운영 DB에는 적용하지 마세요.
 `SUPABASE_URL` 및 `CHECKOUT_TEST_SUPABASE_URL`을 테스트 DB 주소로,
-`CHECKOUT_PRODUCTION_SUPABASE_URL`을 다른 운영 DB 주소로 설정해야 결제 버튼이
-활성화됩니다. 세 주소의 구성이 올바르지 않으면 결제가 차단됩니다. 테스트 주문도
+`CHECKOUT_PRODUCTION_SUPABASE_URL`을 다른 운영 DB 주소로 설정하세요. 별도 테스트
+앱의 서버 환경변수 `CHECKOUT_TEST_SECRET_KEY`에 해당 테스트 프로젝트의 서버 전용
+서비스 역할 키를 안전하게 설정해야 결제 버튼이 활성화됩니다. 이 키는 RLS를 우회하므로
+소스 코드, 브라우저, 로그 또는 공개 저장소에 노출하면 안 됩니다. 운영 서버에
+테스트 키를 설정하지 마세요. 설정이 누락되거나 세 주소의 구성이 올바르지 않으면 결제가 차단됩니다. 테스트 주문도
 테스트 DB의 재고와 장바구니를 변경합니다. 기존 SQLite 주문은 사용자 소유자
 정보가 없어 자동 이전하지 않습니다.
 
@@ -118,8 +122,19 @@ Callback URL을 등록하세요.
 로그인과 CSRF 토큰을 요구합니다. 테스트 DB에서 사용자 JWT와 RLS로 장바구니와
 배송 정보를 검증하고 금액이 0인 pending 주문과 현재 가격의 상품 내역을 한
 트랜잭션으로 생성합니다. 이 API는 재고 차감·장바구니 삭제·결제를 하지 않습니다.
-별도 더미 결제 함수는 주문·재고 차감·장바구니 삭제를 한 트랜잭션으로 처리하며
-실제 결제하지 않습니다.
+주문서 제출은 주문 생성 후 더미 결제를 진행합니다. 기존 pending 주문은 CSRF 토큰을
+포함한 `POST /order/<order_id>/pay`로 결제할 수 있습니다. 서버는 본인 주문과
+장바구니·상품·가격·재고를 다시 검증한 다음에만 서버 전용 키를 사용합니다.
+주문 처리 표시 후 조건부 재고 차감, 금액 저장, 해당 장바구니 삭제, paid 상태
+저장을 각각 확인하며 순서대로 실행합니다. 실결제는 하지 않습니다.
+
+결제 단계의 여러 DB 요청은 **단일 트랜잭션이 아닙니다**. 오류나 통신 단절 시 이미
+변경된 재고·주문·장바구니가 자동 복구되지 않으며 마지막 응답이 유실되면 paid로
+저장되었을 수도 있습니다. 처리 표시가 있는 pending 주문은 자동 재시도하지 않고
+관리자가 주문, 재고, 장바구니 및 paid 상태를 확인해 수동 처리해야 합니다.
+사용자당 pending 주문을 하나로 제한합니다. 가격과 재고를 재확인하더라도 별도
+요청 사이의 모든 동시 변경을 방지하지는 못하므로 이 흐름은 실습용이며 운영
+결제에 사용하면 안 됩니다.
 `POST /cart/add`는 로그인 세션과 CSRF 토큰을 요구하며 `option_id`와 `quantity`를
 JSON 또는 폼으로 받습니다. JSON 요청은 `X-CSRF-Token` 헤더를 사용합니다. 같은
 옵션의 수량은 누적되며, 한 옵션은 장바구니에 최대 99개까지 담을 수 있습니다.

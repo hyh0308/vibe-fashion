@@ -21,9 +21,10 @@ from flask import (
     url_for,
 )
 from postgrest.exceptions import APIError
-from supabase import create_client
+from supabase import ClientOptions, SupabaseException, create_client
 
 from routes.auth import login_required, user_supabase_client
+from routes.payment import PaymentProblem, process_test_payment
 
 shop = Blueprint("shop", __name__)
 
@@ -475,6 +476,61 @@ def test_checkout_enabled():
     return bool(test_url and production_url and test_url != production_url and current_url == test_url)
 
 
+def test_payment_ready():
+    return test_checkout_enabled() and bool(current_app.config["CHECKOUT_TEST_SECRET_KEY"])
+
+
+class OrderCreateProblem(Exception):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def create_pending_order(client, name, phone, address):
+    try:
+        rows = client.rpc("create_pending_order", {
+            "recipient": name, "phone": phone, "address": address,
+        }).execute().data
+    except APIError as error:
+        messages = {
+            "ORDER_EMPTY_CART": ("장바구니가 비어 있습니다.", 400),
+            "ORDER_INVALID_DELIVERY": ("배송 정보를 확인해 주세요.", 400),
+            "ORDER_INVALID_CART": ("상품 수량과 재고를 확인해 주세요.", 409),
+        }
+        if error.code == "P0001" and error.message in messages:
+            message, status = messages[error.message]
+            raise OrderCreateProblem(message, status)
+        if error.code == "23505" and "test_one_pending_order_per_user" in error.message:
+            raise OrderCreateProblem("처리되지 않은 주문이 있습니다. 관리자에게 문의해 주세요.", 409)
+        current_app.logger.error("주문 생성 요청이 거부되었습니다.")
+        raise OrderCreateProblem("주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요.", 503)
+    except httpx.HTTPError:
+        current_app.logger.error("주문 생성 결과를 확인하지 못했습니다.")
+        raise OrderCreateProblem("주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요.", 503)
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
+        current_app.logger.error("주문 생성 결과가 유효하지 않습니다.")
+        raise OrderCreateProblem("주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요.", 503)
+    order_id, order_number = rows[0].get("order_id"), rows[0].get("order_number")
+    if not isinstance(order_id, str) or not order_id or not isinstance(order_number, str) or not order_number:
+        current_app.logger.error("주문 생성 결과가 유효하지 않습니다.")
+        raise OrderCreateProblem("주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요.", 503)
+    return order_id, order_number
+
+
+def test_service_client():
+    if not test_payment_ready():
+        raise PaymentProblem("별도 테스트 결제 환경이 설정되지 않았습니다.", 503)
+    try:
+        return create_client(
+            current_app.config["SUPABASE_URL"], current_app.config["CHECKOUT_TEST_SECRET_KEY"],
+            options=ClientOptions(persist_session=False, auto_refresh_token=False),
+        )
+    except (SupabaseException, httpx.HTTPError, ValueError):
+        current_app.logger.error("테스트 결제 서버에 연결하지 못했습니다.")
+        raise PaymentProblem("테스트 결제 환경을 확인해 주세요.", 503)
+
+
 @shop.post("/order/create")
 @login_required
 def create_order_api():
@@ -489,31 +545,26 @@ def create_order_api():
     if not all(isinstance(value, str) for value in (name, phone, address)):
         return jsonify(success=False, message="배송 정보를 확인해 주세요."), 400
     try:
-        rows = user_supabase_client().rpc("create_pending_order", {
-            "recipient": name, "phone": phone, "address": address,
-        }).execute().data
-    except APIError as error:
-        messages = {
-            "ORDER_EMPTY_CART": ("장바구니가 비어 있습니다.", 400),
-            "ORDER_INVALID_DELIVERY": ("배송 정보를 확인해 주세요.", 400),
-            "ORDER_INVALID_CART": ("상품 수량과 재고를 확인해 주세요.", 409),
-        }
-        if error.code == "P0001" and error.message in messages:
-            message, status = messages[error.message]
-            return jsonify(success=False, message=message), status
-        current_app.logger.error("주문 생성 요청이 거부되었습니다.")
-        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
-    except httpx.HTTPError:
-        current_app.logger.error("주문 생성 결과를 확인하지 못했습니다.")
-        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
-        current_app.logger.error("주문 생성 결과가 유효하지 않습니다.")
-        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
-    order_id, order_number = rows[0].get("order_id"), rows[0].get("order_number")
-    if not isinstance(order_id, str) or not order_id or not isinstance(order_number, str) or not order_number:
-        current_app.logger.error("주문 생성 결과가 유효하지 않습니다.")
-        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
+        order_id, order_number = create_pending_order(user_supabase_client(), name, phone, address)
+    except OrderCreateProblem as error:
+        return jsonify(success=False, message=error.message), error.status
     return jsonify(success=True, order_id=order_id, order_number=order_number), 201
+
+
+@shop.post("/order/<uuid:order_id>/pay")
+@login_required
+def pay_pending_order(order_id):
+    if not test_payment_ready():
+        abort(403, description="더미 결제는 별도 테스트 환경에서만 이용할 수 있습니다.")
+    memo = request.form.get("memo", "").strip()
+    if len(memo) > 500:
+        abort(400, description="배송 메모는 500자 이내로 입력해 주세요.")
+    try:
+        process_test_payment(user_supabase_client(), test_service_client, str(order_id), session["user_id"], memo)
+    except PaymentProblem as error:
+        flash(error.message, "error")
+        return redirect(url_for("shop.view_cart"))
+    return redirect(url_for("shop.order_complete_by_id", order_id=order_id))
 
 
 @shop.route("/checkout", methods=["GET", "POST"])
@@ -534,7 +585,7 @@ def checkout():
 
     subtotal = sum(item["subtotal"] for item in items)
     total = subtotal + (0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE)
-    payment_enabled = test_checkout_enabled()
+    payment_enabled = test_payment_ready()
 
     if request.method == "POST":
         if not payment_enabled:
@@ -558,20 +609,13 @@ def checkout():
             flash("배송 메모는 500자 이내로 입력해 주세요.", "error")
         else:
             try:
-                reference = user_supabase_client().rpc("checkout_cart", {
-                    "recipient": name, "phone": phone, "address": address, "memo": memo,
-                }).execute().data
-                if not isinstance(reference, str) or not reference:
-                    raise RuntimeError("주문 결과가 없습니다.")
-            except APIError:
-                current_app.logger.error("주문을 처리하지 못했습니다.")
-                flash("주문을 처리하지 못했습니다. 재고와 장바구니를 확인해 주세요.", "error")
+                client = user_supabase_client()
+                order_id, _ = create_pending_order(client, name, phone, address)
+                process_test_payment(client, test_service_client, order_id, session["user_id"], memo)
+            except (OrderCreateProblem, PaymentProblem) as error:
+                flash(error.message, "error")
                 return redirect(url_for("shop.view_cart"))
-            except (httpx.HTTPError, RuntimeError):
-                current_app.logger.error("주문 결과를 확인하지 못했습니다.")
-                flash("주문이 접수되었을 수 있습니다. 중복 주문을 방지하려면 다시 시도하지 말고 관리자에게 문의해 주세요.", "error")
-                return redirect(url_for("shop.view_cart"))
-            return redirect(url_for("shop.order_complete", reference=reference))
+            return redirect(url_for("shop.order_complete_by_id", order_id=order_id))
 
         return render_template(
             "checkout.html", items=items, subtotal=subtotal, total=total,
@@ -591,7 +635,26 @@ def order_complete(reference):
     try:
         rows = user_supabase_client().table("orders").select(
             "order_number,recipient_name,total_amount,created_at"
-        ).eq("order_number", reference).eq("profile_id", session["user_id"]).limit(1).execute().data
+        ).eq("order_number", reference).eq("profile_id", session["user_id"]).eq(
+            "status", "paid"
+        ).limit(1).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("주문을 조회하지 못했습니다.")
+        abort(503, description="주문을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    if not rows:
+        abort(404)
+    return render_template("order_complete.html", order=rows[0])
+
+
+@shop.get("/order/complete/<uuid:order_id>")
+@login_required
+def order_complete_by_id(order_id):
+    try:
+        rows = user_supabase_client().table("orders").select(
+            "order_number,recipient_name,total_amount,created_at"
+        ).eq("id", str(order_id)).eq("profile_id", session["user_id"]).eq(
+            "status", "paid"
+        ).limit(1).execute().data
     except (APIError, httpx.HTTPError):
         current_app.logger.error("주문을 조회하지 못했습니다.")
         abort(503, description="주문을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")

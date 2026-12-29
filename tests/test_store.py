@@ -9,6 +9,7 @@ import httpx
 from postgrest.exceptions import APIError
 
 from app import create_app
+from routes.payment import PaymentProblem
 from routes.shop import get_cart_items
 
 
@@ -25,6 +26,7 @@ class StoreTestCase(unittest.TestCase):
                 "SUPABASE_PUBLISHABLE_KEY": "test-publishable-key",
                 "CHECKOUT_TEST_SUPABASE_URL": "https://example.supabase.co",
                 "CHECKOUT_PRODUCTION_SUPABASE_URL": "https://production.supabase.co",
+                "CHECKOUT_TEST_SECRET_KEY": "test-only-key",
                 "AUTH_SESSION_DIR": str(Path(self.temp_dir.name) / "sessions"),
             }
         )
@@ -738,26 +740,30 @@ class StoreTestCase(unittest.TestCase):
                     f"/cart/add/{product_id}", data={**data, "quantity": value}
                 ).status_code, 400)
 
-    def test_checkout_uses_user_client_and_atomic_checkout_rpc(self):
+    def test_checkout_creates_pending_order_then_runs_test_payment(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        user_client.rpc.return_value.execute.return_value.data = "order-123"
+        order_id = "11111111-1111-4111-8111-111111111111"
+        user_client.rpc.return_value.execute.return_value.data = [{"order_id": order_id, "order_number": "order-123"}]
         items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000, "stock": 2}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
-             patch("routes.shop.get_cart_items", return_value=items):
+             patch("routes.shop.get_cart_items", return_value=items), \
+             patch("routes.shop.process_test_payment") as payment:
             response = self.client.post("/checkout", data={
                 "csrf_token": token, "name": "홍길동",
                 "phone": "010-1234-5678", "address": "서울시 마포구", "memo": "문 앞에 놓아 주세요",
             })
-        self.assertEqual(response.location, "/order/order-123")
-        user_client.rpc.assert_called_once_with("checkout_cart", {
+        self.assertEqual(response.location, f"/order/complete/{order_id}")
+        user_client.rpc.assert_called_once_with("create_pending_order", {
             "recipient": "홍길동", "phone": "010-1234-5678",
-            "address": "서울시 마포구", "memo": "문 앞에 놓아 주세요",
+            "address": "서울시 마포구",
         })
+        self.assertEqual(payment.call_args.args[0], user_client)
+        self.assertEqual(payment.call_args.args[2:], (order_id, "user-1", "문 앞에 놓아 주세요"))
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
 
@@ -822,6 +828,13 @@ class StoreTestCase(unittest.TestCase):
                     "phone": "010-1234-5678", "address": "서울시 마포구",
                 })
                 self.assertEqual(response.status_code, 403)
+            self.app.config["CHECKOUT_TEST_SUPABASE_URL"] = "https://example.supabase.co"
+            self.app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"] = "https://production.supabase.co"
+            self.app.config["CHECKOUT_TEST_SECRET_KEY"] = ""
+            self.assertEqual(self.client.post("/order/checkout", data={
+                "csrf_token": token, "name": "홍길동",
+                "phone": "010-1234-5678", "address": "서울시 마포구",
+            }).status_code, 403)
             user_client.rpc.assert_not_called()
 
     def test_uncertain_checkout_does_not_send_user_to_placeholder_orders(self):
@@ -843,7 +856,28 @@ class StoreTestCase(unittest.TestCase):
             self.assertEqual(response.location, "/cart")
             cart_items.return_value = []
             cart = self.client.get(response.location)
-        self.assertIn("중복 주문을 방지하려면 다시 시도하지 말고".encode(), cart.data)
+        self.assertIn("중복 생성 방지".encode(), cart.data)
+
+    def test_failed_payment_redirects_to_cart_not_completion(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        order_id = "11111111-1111-4111-8111-111111111111"
+        user_client.rpc.return_value.execute.return_value.data = [{"order_id": order_id, "order_number": "order-123"}]
+        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000, "stock": 2}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items), \
+             patch("routes.shop.process_test_payment", side_effect=PaymentProblem("관리자에게 문의해 주세요.", 503)):
+            response = self.client.post("/order/checkout", data={
+                "csrf_token": token, "name": "홍길동",
+                "phone": "010-1234-5678", "address": "서울시 마포구",
+            })
+            self.assertEqual(response.location, "/cart")
+            response = self.client.post(f"/order/{order_id}/pay", data={"csrf_token": token})
+            self.assertEqual(response.location, "/cart")
 
     def test_unavailable_cart_item_can_be_removed_but_not_ordered(self):
         token = self.csrf_token()
@@ -873,7 +907,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
         result.return_value.data = []
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client):
@@ -881,6 +915,15 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         query = user_client.table.return_value.select.return_value.eq.return_value
         query.eq.assert_called_once_with("profile_id", "user-1")
+        query.eq.return_value.eq.assert_called_once_with("status", "paid")
+        user_client.reset_mock()
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.get("/order/complete/11111111-1111-4111-8111-111111111111")
+        self.assertEqual(response.status_code, 404)
+        query = user_client.table.return_value.select.return_value.eq.return_value
+        query.eq.assert_called_once_with("profile_id", "user-1")
+        query.eq.return_value.eq.assert_called_once_with("status", "paid")
 
     def test_existing_database_gets_order_reference_migration(self):
         legacy_database = Path(self.temp_dir.name) / "legacy.sqlite"
