@@ -13,20 +13,25 @@
           {% for item in items %}
             <article class="cart-item row align-items-center g-3 py-3 border-top">
               <div class="col-3 col-md-2">
-                <img class="img-fluid rounded" src="{{ item.image }}" alt="{{ item.name }}">
+                {% if item.image %}<img class="img-fluid rounded" src="{{ item.image }}" alt="{{ item.name }}">{% endif %}
               </div>
               <div class="col-9 col-md-4">
                 <p class="small text-secondary mb-1">{{ item.category }}</p>
                 <h2 class="h6 mb-2">{{ item.name }}</h2>
-                <strong>{{ format_price(item.price) }}원</strong>
+                {% if item.unavailable %}
+                  <p class="text-danger small">주문하려면 삭제해 주세요.</p>
+                {% else %}
+                  <p class="small text-secondary">{{ item.color }} / {{ item.size }}</p>
+                  <strong>{{ format_price(item.price) }}원</strong>
+                {% endif %}
               </div>
               <div class="col-6 col-md-2">
                 <label class="form-label small mb-1" for="quantity-{{ item.id }}">수량</label>
                 <input type="hidden" name="product_id" value="{{ item.id }}">
-                <input class="form-control form-control-sm" id="quantity-{{ item.id }}" name="quantity_{{ item.id }}" type="number" min="0" max="{{ item.stock }}" value="{{ item.quantity }}">
+                <input class="form-control form-control-sm" id="quantity-{{ item.id }}" name="quantity_{{ item.id }}" type="number" min="0" max="{{ item.stock }}" value="{{ 0 if item.unavailable else item.quantity }}">
               </div>
               <div class="col-6 col-md-3 text-end">
-                <strong>{{ format_price(item.subtotal) }}원</strong>
+                {% if not item.unavailable %}<strong>{{ format_price(item.subtotal) }}원</strong>{% endif %}
               </div>
               <div class="col-md-1 text-end">
                 <button class="btn btn-sm btn-outline-secondary" type="submit" form="remove-{{ item.id }}" aria-label="{{ item.name }} 삭제">삭제</button>
@@ -37,7 +42,7 @@
         </form>
 
         {% for item in items %}
-          <form id="remove-{{ item.id }}" action="{{ url_for('shop.remove_from_cart', product_id=item.id) }}" method="post">
+          <form id="remove-{{ item.id }}" action="{{ url_for('shop.remove_from_cart', cart_id=item.id) }}" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           </form>
         {% endfor %}

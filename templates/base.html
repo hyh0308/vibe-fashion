@@ -32,7 +32,7 @@
         </div>
         <a class="nav-link me-3" href="{{ url_for('auth.mypage') if session.get('user_id') else url_for('auth.login') }}">{{ '마이페이지' if session.get('user_id') else '로그인' }}</a>
         <a class="btn btn-outline-dark btn-sm" href="{{ url_for('shop.view_cart') }}">
-          장바구니 <span class="badge text-bg-dark rounded-pill">{{ cart_count }}</span>
+          장바구니 {% if cart_count is not none %}<span class="badge text-bg-dark rounded-pill">{{ cart_count }}</span>{% endif %}
         </a>
       </div>
     </div>

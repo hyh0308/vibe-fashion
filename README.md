@@ -1,6 +1,8 @@
 # VIBE-FASHION
 
-Python 3.15과 Flask로 만든 한국어 패션 쇼핑몰 예제입니다. 앱 팩토리 패턴으로 앱을 만들고, 상품 검색, 카테고리 필터, 장바구니, SQLite 주문 저장을 제공합니다. Supabase 환경변수도 설정할 수 있으며, 현재 주문과 재고 데이터는 SQLite에 저장합니다.
+Python 3.15과 Flask로 만든 한국어 패션 쇼핑몰 예제입니다. 상품 검색과 로그인 기반
+장바구니·주문을 제공하며, 회원 데이터는 Supabase의 사용자 JWT와 RLS로 접근합니다.
+기존 SQLite 주문은 별도 보관하며 새 화면에서 조회하지 않습니다.
 
 ## 시작하기
 
@@ -22,7 +24,9 @@ Windows에서는 가상환경과 의존성을 설치한 후 `start-server.bat`�
 
 ```text
 app.py                  앱 팩토리와 앱 실행
-routes/shop.py          상품, 장바구니, 주문 경로와 SQLite 처리
+routes/shop.py          상품, 장바구니, 주문 경로와 기존 SQLite 보관
+routes/session.py       서버 측 브라우저 세션 저장소
+supabase/migrations/    Supabase 주문 처리 마이그레이션
 templates/              Flask/Jinja 화면
 static/style.css        Bootstrap 보완 스타일
 instance/               SQLite 데이터베이스
@@ -60,32 +64,49 @@ Supabase Auth에서 이메일 가입과 이메일 확인을 활성화하고 이�
 브라우저와 이메일 링크를 여는 브라우저가 같아야 하며 접속 hostname도 `SITE_URL`과
 같아야 합니다 (`localhost`와 `127.0.0.1`은 다릅니다).
 
-PKCE verifier와 재설정 코드는 Flask의 서명된 브라우저 세션에 일시 보관되며
-암호화되지는 않습니다. 운영 환경에서는 HTTPS를 사용하고 프록시와 웹 서버의
+PKCE verifier와 재설정 코드는 서버 세션에 암호화해 일시 보관합니다.
+운영 환경에서는 HTTPS를 사용하고 프록시와 웹 서버의
 접근 로그에 인증 콜백의 쿼리 문자열이 기록되지 않도록 설정하세요.
 `python app.py` 개발 서버는 인증 콜백의 쿼리 문자열을 접근 로그에서 제외합니다.
 이메일 발송과 실제 메일 수신은 Supabase 프로젝트에서 확인해야 합니다.
 
-## Microsoft 로그인 및 세션 저장소
+## 소셜 로그인 및 세션 저장소
 
-Supabase 토큰은 브라우저 세션이 아닌 서버 파일에 암호화해 저장합니다. 파일은
-로그아웃 시 삭제되며, 세션은 30일 후 만료됩니다. 만료 파일은 다음 로그인 때
-정리됩니다. 암호화 키는 고정된 `SECRET_KEY`에서 파생되므로 이를 변경하면
-기존 세션은 다시 로그인해야 합니다.
+브라우저 쿠키에는 임의의 세션 식별자만 저장하며 HttpOnly와 SameSite=Lax를
+사용합니다. `SITE_URL`이 HTTPS이면 Secure도 설정합니다. Supabase access/refresh
+토큰과 나머지 브라우저 세션 데이터는 서버에서 암호화해 저장합니다. access 토큰
+만료 시 refresh 토큰을 갱신하고, 갱신이 실패하면 세션을 삭제하고 재로그인을
+요청합니다. 세션의 만료 기간은 30일이며 갱신 시 연장될 수 있습니다. 만료 파일은
+다음 로그인 때 정리됩니다.
+암호화 키는 고정된 `SECRET_KEY`에서 파생되므로 이를 변경하면 다시 로그인해야 합니다.
 
-Azure App Service에서는 `/home/vibe-fashion-auth-sessions`를 사용합니다.
-`/home`의 영구 공유 저장소를 활성화하고 모든 인스턴스가 같은 저장소와
-`SECRET_KEY`를 사용하도록 설정하세요. 필요하면 `AUTH_SESSION_DIR`로 경로를
-지정할 수 있습니다. 이 디렉터리는 웹에서 직접 접근할 수 없어야 하며
-신뢰할 수 있는 앱 관리자만 접근해야 합니다. 로컬에서는 `instance/auth-sessions`를
-사용합니다.
+로컬에서는 `instance/auth-sessions`를, Azure App Service에서는 인스턴스의
+임시 디렉터리를 사용합니다. 현재 저장소는 **단일 인스턴스**와 신뢰할 수 있는
+로컬 파일 잠금을 전제로 합니다. Azure에서 인스턴스를 재시작하면 세션이 사라져
+다시 로그인해야 할 수 있습니다. 다중 인스턴스에서는 공유 세션 저장소로 교체해야
+하며 SQLite 잠금에 의존하는 네트워크 파일 공유를 사용하지 마세요.
+`AUTH_SESSION_DIR`로 경로를 변경할 수 있으며 웹에서 접근할 수 없고 신뢰할 수
+있는 앱 관리자만 접근할 수 있어야 합니다.
 
 Supabase의 Azure 제공자를 활성화하고 Entra 앱 등록의 웹 리디렉션 URI에
 Supabase의 OAuth Callback URL을 등록하세요. Supabase Redirect URLs에도
 `SITE_URL/auth/callback`을 추가하세요. 이메일 로그인이 필요한 Microsoft 계정을
-사용해야 합니다. Kakao에서도 같은 콜백을 사용할 수 있지만 Kakao 로그인
-시작 경로와 제공자 설정은 별도로 필요합니다.
+사용해야 합니다. Kakao 제공자에는 카카오 앱의 REST API 키와 해당 키의
+클라이언트 시크릿을 설정하고, 카카오 앱의 Redirect URI에는 Supabase OAuth
+Callback URL을 등록하세요.
 
 로그아웃은 Supabase의 기본 전역 로그아웃을 사용하므로 다른 기기의 Supabase
 세션도 종료됩니다. 운영 서버와 프록시는 `/auth/callback`의 쿼리 문자열도
 접근 로그에 기록하지 않도록 설정하세요.
+
+## 장바구니와 주문 배포
+
+운영 DB에 앱을 배포하기 전에 `supabase/migrations/202612290001_checkout.sql`을
+Supabase 마이그레이션으로 적용하세요. 이 변경은 기존 인증 사용자의 직접 주문
+INSERT 권한을 제거하고, RLS를 적용하는 전용 비로그인 역할과 원자적 주문 함수를
+추가합니다. 마이그레이션을 적용하지 않으면 새 주문은 실패합니다. 기존 SQLite
+주문은 사용자 소유자 정보가 없어 자동 이전하지 않습니다.
+
+장바구니와 주문에는 로그인이 필요하고, 상품에는 재고가 있는 옵션이 있어야 합니다.
+주문 함수는 상품 가격과 재고를 서버에서 다시 확인하고, 주문·재고 차감·장바구니
+삭제를 하나의 트랜잭션으로 처리합니다. 데모 주문은 실제 결제하지 않습니다.

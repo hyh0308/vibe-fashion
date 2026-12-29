@@ -1,5 +1,6 @@
 import os
 import secrets
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -7,6 +8,7 @@ from flask import Flask, g
 from werkzeug.serving import WSGIRequestHandler
 
 from routes.auth import auth
+from routes.session import SQLiteSessionInterface
 from routes.shop import shop, initialize_database
 
 
@@ -37,7 +39,7 @@ def create_app(test_config=None):
         SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
         AUTH_SESSION_DIR=os.getenv("AUTH_SESSION_DIR")
         or (
-            "/home/vibe-fashion-auth-sessions"
+            str(Path(tempfile.gettempdir()) / "vibe-fashion-auth-sessions")
             if os.getenv("WEBSITE_SITE_NAME")
             else str(Path(app.instance_path) / "auth-sessions")
         ),
@@ -45,6 +47,11 @@ def create_app(test_config=None):
 
     if test_config:
         app.config.update(test_config)
+
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = app.config["SITE_URL"].lower().startswith("https://")
+    app.session_interface = SQLiteSessionInterface()
 
     Path(app.instance_path).mkdir(parents=True, exist_ok=True)
     Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)

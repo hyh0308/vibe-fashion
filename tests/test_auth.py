@@ -1,4 +1,6 @@
 import os
+import json
+from concurrent.futures import ThreadPoolExecutor
 import secrets
 import tempfile
 import time
@@ -13,7 +15,7 @@ from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
 from app import RedactingRequestHandler, create_app
-from routes.auth import FileSessionStore
+from routes.auth import FileSessionStore, get_account_details, user_supabase_client
 
 
 class AuthTestCase(unittest.TestCase):
@@ -58,6 +60,9 @@ class AuthTestCase(unittest.TestCase):
         patcher = patch.object(SyncGoTrueClient, "_request", autospec=True, side_effect=fake_request)
         patcher.start()
         self.addCleanup(patcher.stop)
+        details_patcher = patch("routes.auth.get_account_details", return_value=(None, [], []))
+        details_patcher.start()
+        self.addCleanup(details_patcher.stop)
 
     def post(self, url, **data):
         self.client.get("/auth/login")
@@ -144,7 +149,7 @@ class AuthTestCase(unittest.TestCase):
         restored = SimpleNamespace(user=SimpleNamespace(id="user-1"))
         with patch.object(SyncGoTrueClient, "set_session", return_value=restored) as restore:
             with patch.object(SyncGoTrueClient, "sign_out") as sign_out:
-                self.assertEqual(self.post("/auth/logout").location, "/auth/login")
+                self.assertEqual(self.post("/auth/logout").location, "/auth/login?success=logged_out")
         restore.assert_called_once_with("fake-access-token", "fake-refresh-token")
         sign_out.assert_called_once_with()
         self.assertEqual(list(self.session_dir.glob("*.session")), [])
@@ -217,7 +222,8 @@ class AuthTestCase(unittest.TestCase):
         with patch.object(SyncGoTrueClient, "verify_otp", autospec=True) as verify:
             verify.return_value = SimpleNamespace(
                 user=SimpleNamespace(id="user-1", email="test@example.com"),
-                session=SimpleNamespace(access_token="fake-access-token", refresh_token="fake-refresh-token"),
+                session=SimpleNamespace(access_token="fake-access-token", refresh_token="fake-refresh-token",
+                                        expires_at=int(time.time()) + 3600),
             )
             response = self.client.get("/auth/confirm?token_hash=fake-hash&type=signup")
             self.assertEqual(response.location, "/mypage")
@@ -315,7 +321,7 @@ class AuthTestCase(unittest.TestCase):
         with patch.object(FileSessionStore, "get", side_effect=OSError("offline")):
             with self.assertLogs(self.app.logger, level="ERROR"):
                 response = self.client.get("/mypage")
-        self.assertEqual(response.location, "/auth/login?error=auth_error")
+        self.assertEqual(response.location, "/auth/login?error=login_required")
 
     def test_session_file_is_encrypted_and_shared_between_app_instances(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
@@ -337,15 +343,124 @@ class AuthTestCase(unittest.TestCase):
         other_client.set_cookie("session", self.client.get_cookie("session").value)
         self.assertEqual(other_client.get("/mypage").status_code, 200)
 
-    def test_expired_session_is_removed(self):
+    def test_browser_cookie_is_only_an_opaque_identifier_and_is_secure(self):
+        response = self.post("/auth/login", email="test@example.com", password="secret123")
+        cookie = response.headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("Secure", cookie)
+        value = self.client.get_cookie("session").value
+        self.assertRegex(value, r"^[A-Za-z0-9_-]{43}$")
+        self.assertNotIn("fake-access-token", cookie)
+        self.assertNotIn("fake-refresh-token", cookie)
+        self.assertNotIn("test@example.com", cookie)
+
+    def test_expired_access_token_is_refreshed_and_persisted(self):
+        self.auth_response["expires_at"] = int(time.time()) - 1
         self.post("/auth/login", email="test@example.com", password="secret123")
         with self.client.session_transaction() as browser_session:
-            session_file = self.session_dir / f'{browser_session["auth_session_id"]}.session'
+            session_id = browser_session["auth_session_id"]
+        self.auth_response.update(
+            access_token="new-access-token",
+            refresh_token="new-refresh-token",
+            expires_at=int(time.time()) + 3600,
+        )
+        self.assertEqual(self.client.get("/mypage").status_code, 200)
+        refresh_requests = [r for r in self.requests if r[1] == "token" and
+                            r[2].get("body", {}).get("refresh_token") == "fake-refresh-token"]
+        self.assertEqual(len(refresh_requests), 1)
+        with self.app.app_context():
+            saved = json.loads(FileSessionStore().get(session_id))
+        self.assertEqual(saved["access_token"], "new-access-token")
+        self.assertEqual(saved["refresh_token"], "new-refresh-token")
+        self.assertEqual(self.client.get("/mypage").status_code, 200)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_refresh_failure_deletes_session_and_requests_login(self):
+        self.auth_response["expires_at"] = int(time.time()) - 1
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.error = AuthApiError("fake-refresh-token", 400, "invalid_grant")
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            response = self.client.get("/mypage")
+        self.assertEqual(response.location, "/auth/login?error=login_required")
+        self.assertEqual(list(self.session_dir.glob("*.session")), [])
+        self.assertNotIn("fake-refresh-token", str(logs.output))
+
+    def test_simultaneous_requests_refresh_once(self):
+        self.auth_response["expires_at"] = int(time.time()) - 1
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        cookie = self.client.get_cookie("session").value
+        self.auth_response.update(
+            access_token="new-access-token",
+            refresh_token="new-refresh-token",
+            expires_at=int(time.time()) + 3600,
+        )
+
+        def request_page():
+            client = self.app.test_client()
+            client.set_cookie("session", cookie)
+            return client.get("/mypage").status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(lambda _: request_page(), range(2)))
+        self.assertEqual(statuses, [200, 200])
+        refresh_requests = [r for r in self.requests if r[1] == "token" and
+                            r[2].get("body", {}).get("refresh_token") == "fake-refresh-token"]
+        self.assertEqual(len(refresh_requests), 1)
+
+    def test_user_clients_are_isolated_and_send_user_bearer_token(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        with self.client.session_transaction() as browser_session:
+            first_session = dict(browser_session)
+        other_client = self.app.test_client()
+        self.user["id"] = "user-2"
+        self.auth_response.update(access_token="other-access-token", refresh_token="other-refresh-token")
+        other_client.get("/auth/login")
+        with other_client.session_transaction() as browser_session:
+            csrf = browser_session["csrf_token"]
+        other_client.post("/auth/login", data={
+            "email": "other@example.com", "password": "secret123", "csrf_token": csrf,
+        })
+        with other_client.session_transaction() as browser_session:
+            second_session = dict(browser_session)
+        with self.app.test_request_context("/"):
+            from flask import session
+            session.update(first_session)
+            first = user_supabase_client()
+            self.assertEqual(first.postgrest.session.headers["Authorization"], "Bearer fake-access-token")
+            self.assertEqual(first.postgrest.session.headers["apikey"], "test-key")
+        with self.app.test_request_context("/"):
+            session.update(second_session)
+            second = user_supabase_client()
+            self.assertEqual(second.postgrest.session.headers["Authorization"], "Bearer other-access-token")
+        self.assertIsNot(first, second)
+
+    def test_account_data_queries_are_scoped_to_the_current_user(self):
+        client = Mock()
+        profile = client.table.return_value.select.return_value.eq.return_value
+        profile.limit.return_value.execute.return_value.data = []
+        records = profile.order.return_value.limit.return_value.execute.return_value
+        records.data = []
+        with self.app.test_request_context("/mypage"):
+            from flask import session
+            session["user_id"] = "user-1"
+            with patch("routes.auth.user_supabase_client", return_value=client):
+                self.assertEqual(get_account_details(), (None, [], []))
+        tables = [call.args[0] for call in client.table.call_args_list]
+        self.assertEqual(tables, ["profiles", "orders", "refunds"])
+        self.assertEqual(
+            client.table.return_value.select.return_value.eq.call_args_list,
+            [unittest.mock.call("id", "user-1"),
+             unittest.mock.call("profile_id", "user-1"),
+             unittest.mock.call("profile_id", "user-1")],
+        )
+
+    def test_expired_browser_session_requires_login(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
         future = time.time() + 30 * 24 * 60 * 60 + 60
         with patch("routes.auth.time.time", return_value=future):
             response = self.client.get("/mypage")
         self.assertEqual(response.location, "/auth/login?error=login_required")
-        self.assertFalse(session_file.exists())
 
     def test_expired_files_are_cleaned_when_a_new_session_is_created(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
@@ -365,7 +480,7 @@ class AuthTestCase(unittest.TestCase):
         session_file.write_bytes(b"tampered")
         with self.assertLogs(self.app.logger, level="ERROR"):
             response = self.client.get("/mypage")
-        self.assertEqual(response.location, "/auth/login?error=auth_error")
+        self.assertEqual(response.location, "/auth/login?error=login_required")
 
     def test_session_id_cannot_traverse_storage_directory(self):
         with self.app.app_context():
@@ -381,13 +496,16 @@ class AuthTestCase(unittest.TestCase):
             with self.assertRaises(ValueError):
                 FileSessionStore().get(other_id)
 
-    def test_azure_uses_persistent_home_for_sessions(self):
+    def test_azure_uses_local_storage_for_sessions(self):
         with patch.dict(os.environ, {"WEBSITE_SITE_NAME": "test-app", "AUTH_SESSION_DIR": ""}):
             app = create_app({
                 "TESTING": True,
                 "DATABASE": str(Path(self.temp_dir.name) / "azure.sqlite"),
             })
-        self.assertEqual(app.config["AUTH_SESSION_DIR"], "/home/vibe-fashion-auth-sessions")
+        self.assertEqual(
+            app.config["AUTH_SESSION_DIR"],
+            str(Path(tempfile.gettempdir()) / "vibe-fashion-auth-sessions"),
+        )
 
     def test_get_logout_revokes_and_invalidates_old_cookie(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
@@ -396,7 +514,7 @@ class AuthTestCase(unittest.TestCase):
         with patch.object(SyncGoTrueClient, "set_session", return_value=restored):
             with patch.object(SyncGoTrueClient, "sign_out") as sign_out:
                 response = self.client.get("/auth/logout")
-        self.assertEqual(response.location, "/")
+        self.assertEqual(response.location, "/auth/login?success=logged_out")
         sign_out.assert_called_once_with()
         stale_client = self.app.test_client()
         stale_client.set_cookie("session", old_cookie)

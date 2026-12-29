@@ -47,6 +47,21 @@
                 <h3 class="h6 mb-0">{{ product.name }}</h3>
                 <strong class="product-price text-nowrap">{{ product.price }}</strong>
               </div>
+              {% if product.options %}
+                <form action="{{ url_for('shop.add_to_cart', product_id=product.id) }}" method="post" class="mt-3">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <label class="visually-hidden" for="option-{{ product.id }}">상품 옵션</label>
+                  <select class="form-select form-select-sm mb-2" id="option-{{ product.id }}" name="option_id" required>
+                    <option value="">옵션 선택</option>
+                    {% for option in product.options %}
+                      <option value="{{ option.id }}">{{ option.color }} / {{ option.size }}{% if option.additional_price %} (+{{ format_price(option.additional_price) }}원){% endif %}</option>
+                    {% endfor %}
+                  </select>
+                  <button class="btn btn-outline-dark btn-sm w-100" type="submit">장바구니 담기</button>
+                </form>
+              {% else %}
+                <p class="small text-secondary mt-3 mb-0">구매 가능한 옵션이 없습니다.</p>
+              {% endif %}
             </div>
           </article>
         </div>

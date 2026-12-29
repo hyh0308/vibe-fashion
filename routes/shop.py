@@ -1,7 +1,9 @@
 import hmac
 import secrets
 import sqlite3
+from uuid import UUID
 
+import httpx
 from flask import (
     Blueprint,
     abort,
@@ -14,8 +16,10 @@ from flask import (
     session,
     url_for,
 )
+from postgrest.exceptions import APIError
 from supabase import create_client
 
+from routes.auth import login_required, user_supabase_client
 
 shop = Blueprint("shop", __name__)
 
@@ -73,16 +77,29 @@ def protect_forms():
             abort(400, description="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요.")
 
 
+@shop.after_request
+def protect_private_response(response):
+    if session.get("user_id"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @shop.app_context_processor
 def add_template_helpers():
     """템플릿에서 공통으로 쓰는 값과 함수를 전달합니다."""
     if "csrf_token" not in session:
         session["csrf_token"] = secrets.token_urlsafe(32)
 
-    cart = session.get("cart", {})
+    cart_count = getattr(g, "cart_count", None)
+    if session.get("user_id") and request.blueprint == "shop":
+        try:
+            response = user_supabase_client().table("carts").select("quantity").execute()
+            cart_count = sum(item["quantity"] for item in response.data)
+        except (APIError, httpx.HTTPError):
+            current_app.logger.error("장바구니 수량을 조회하지 못했습니다.")
     return {
         "csrf_token": session["csrf_token"],
-        "cart_count": sum(cart.values()),
+        "cart_count": cart_count,
         "format_price": lambda value: f"{value:,}",
         "shipping_fee": lambda subtotal: (
             0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE
@@ -119,41 +136,53 @@ def index():
     )
 
 
-@shop.post("/cart/add/<int:product_id>")
+@shop.post("/cart/add/<uuid:product_id>")
+@login_required
 def add_to_cart(product_id):
-    """선택한 상품을 장바구니에 한 개 추가합니다."""
-    product = product_by_id(product_id)
-    cart = session.get("cart", {})
-    product_key = str(product["id"])
-
-    if int(cart.get(product_key, 0)) >= product["stock"]:
-        flash("선택한 상품의 재고가 부족해요.", "error")
+    try:
+        option_id = str(UUID(request.form.get("option_id", "")))
+    except ValueError:
+        abort(400, description="상품 옵션을 선택해 주세요.")
+    try:
+        client = user_supabase_client()
+        options = client.table("product_options").select("id,stock").eq(
+            "id", option_id
+        ).eq("product_id", str(product_id)).execute().data
+        if not options or options[0]["stock"] < 1:
+            flash("선택한 상품의 재고가 부족해요.", "error")
+            return redirect(url_for("shop.index"))
+        user_id = session["user_id"]
+        rows = client.table("carts").select("id,quantity").eq(
+            "profile_id", user_id
+        ).eq("option_id", option_id).execute().data
+        quantity = (rows[0]["quantity"] if rows else 0) + 1
+        if quantity > min(options[0]["stock"], 99):
+            flash("선택한 상품의 재고가 부족해요.", "error")
+            return redirect(url_for("shop.index"))
+        if rows:
+            changed = client.table("carts").update({"quantity": quantity}).eq(
+                "id", rows[0]["id"]
+            ).eq("quantity", rows[0]["quantity"]).execute().data
+            if not changed:
+                raise RuntimeError("장바구니가 변경되었습니다.")
+        else:
+            client.table("carts").insert({
+                "profile_id": user_id, "product_id": str(product_id),
+                "option_id": option_id, "quantity": 1,
+            }).execute()
+    except (APIError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("장바구니에 상품을 추가하지 못했습니다.")
+        flash("장바구니를 변경하지 못했습니다. 다시 시도해 주세요.", "error")
         return redirect(url_for("shop.index"))
-
-    cart[product_key] = min(int(cart.get(product_key, 0)) + 1, 99)
-    session["cart"] = cart
-    flash(f"{product['name']}을(를) 장바구니에 담았어요.", "success")
+    flash("상품을 장바구니에 담았어요.", "success")
     return redirect(url_for("shop.index"))
 
 
 @shop.get("/cart")
+@login_required
 def view_cart():
     """장바구니 상품과 금액을 보여 줍니다."""
-    cart = session.get("cart", {})
-    products = {str(item["id"]): item for item in get_products()}
-    items = []
-
-    for product_id, quantity in cart.items():
-        product = products.get(product_id)
-        if product:
-            items.append(
-                {
-                    **product,
-                    "quantity": quantity,
-                    "subtotal": product["price"] * quantity,
-                }
-            )
-
+    items = get_cart_items()
     return render_template(
         "cart.html",
         items=items,
@@ -162,56 +191,69 @@ def view_cart():
 
 
 @shop.post("/cart/update")
+@login_required
 def update_cart():
     """장바구니 수량을 재고 수량 안에서 변경합니다."""
-    cart = {}
-    products = {str(item["id"]): item for item in get_products()}
-
-    for product_id in request.form.getlist("product_id"):
+    items = get_cart_items()
+    quantities = {}
+    for item in items:
         try:
-            quantity = int(request.form.get(f"quantity_{product_id}", "0"))
+            quantity = int(request.form.get(f"quantity_{item['id']}", ""))
         except ValueError:
-            quantity = 0
-
-        product = products.get(product_id)
-        if quantity > 0 and product and product["stock"] > 0:
-            cart[product_id] = min(quantity, product["stock"], 99)
-
-    session["cart"] = cart
+            abort(400, description="수량을 확인해 주세요.")
+        if quantity < 0 or quantity > min(item["stock"], 99):
+            flash("상품 수량과 재고를 확인해 주세요.", "error")
+            return redirect(url_for("shop.view_cart"))
+        quantities[item["id"]] = (quantity, item["quantity"])
+    try:
+        client = user_supabase_client()
+        for item_id, (quantity, previous) in quantities.items():
+            query = client.table("carts")
+            if quantity:
+                query = query.update({"quantity": quantity})
+            else:
+                query = query.delete()
+            changed = query.eq("id", item_id).eq("profile_id", session["user_id"]).eq(
+                "quantity", previous
+            ).execute().data
+            if not changed:
+                raise RuntimeError("장바구니가 변경되었습니다.")
+    except (APIError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("장바구니 수량을 변경하지 못했습니다.")
+        flash("일부 장바구니 수량을 변경하지 못했습니다. 다시 확인해 주세요.", "error")
+        return redirect(url_for("shop.view_cart"))
     flash("장바구니를 업데이트했어요.", "success")
     return redirect(url_for("shop.view_cart"))
 
 
-@shop.post("/cart/remove/<int:product_id>")
-def remove_from_cart(product_id):
+@shop.post("/cart/remove/<uuid:cart_id>")
+@login_required
+def remove_from_cart(cart_id):
     """장바구니에서 상품 하나를 삭제합니다."""
-    cart = session.get("cart", {})
-    cart.pop(str(product_id), None)
-    session["cart"] = cart
+    try:
+        rows = user_supabase_client().table("carts").delete().eq(
+            "id", str(cart_id)
+        ).eq("profile_id", session["user_id"]).execute().data
+        if not rows:
+            raise RuntimeError("장바구니 상품을 찾을 수 없습니다.")
+    except (APIError, httpx.HTTPError, RuntimeError):
+        current_app.logger.error("장바구니 상품을 삭제하지 못했습니다.")
+        flash("장바구니를 변경하지 못했습니다. 다시 시도해 주세요.", "error")
+        return redirect(url_for("shop.view_cart"))
     flash("상품을 장바구니에서 삭제했어요.", "success")
     return redirect(url_for("shop.view_cart"))
 
 
 @shop.route("/checkout", methods=["GET", "POST"])
+@login_required
 def checkout():
     """배송 정보를 받아 재고를 확인하고 주문을 저장합니다."""
-    cart = session.get("cart", {})
-    products = {str(item["id"]): item for item in get_products()}
-    items = []
-
-    for product_id, quantity in cart.items():
-        product = products.get(product_id)
-        if product:
-            items.append(
-                {
-                    **product,
-                    "quantity": quantity,
-                    "subtotal": product["price"] * quantity,
-                }
-            )
-
+    items = get_cart_items()
     if not items:
         flash("장바구니가 비어 있어요.", "error")
+        return redirect(url_for("shop.view_cart"))
+    if any(item.get("unavailable") for item in items):
+        flash("판매가 중지된 상품을 장바구니에서 삭제해 주세요.", "error")
         return redirect(url_for("shop.view_cart"))
 
     subtotal = sum(item["subtotal"] for item in items)
@@ -226,69 +268,71 @@ def checkout():
             flash("받으실 분, 연락처, 배송지를 모두 입력해 주세요.", "error")
             return render_template("checkout.html", items=items, total=total)
 
-        connection = get_db()
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            product_ids = [item["id"] for item in items]
-            placeholders = ",".join("?" for _ in product_ids)
-            stock_rows = connection.execute(
-                f"SELECT id, stock FROM inventory WHERE id IN ({placeholders})",
-                product_ids,
-            )
-            available_stock = {row["id"]: row["stock"] for row in stock_rows}
-
-            if any(
-                available_stock.get(item["id"], 0) < item["quantity"]
-                for item in items
-            ):
-                flash("재고가 부족한 상품이 있어요. 장바구니를 확인해 주세요.", "error")
-                return redirect(url_for("shop.view_cart"))
-
-            reference = secrets.token_urlsafe(12)
-            cursor = connection.execute(
-                """
-                INSERT INTO orders (reference, customer_name, phone, address, total)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (reference, name, phone, address, total),
-            )
-            connection.executemany(
-                """
-                INSERT INTO order_items (order_id, product_name, quantity, unit_price)
-                VALUES (?, ?, ?, ?)
-                """,
-                [
-                    (cursor.lastrowid, item["name"], item["quantity"], item["price"])
-                    for item in items
-                ],
-            )
-            connection.executemany(
-                "UPDATE inventory SET stock = stock - ? WHERE id = ?",
-                [(item["quantity"], item["id"]) for item in items],
-            )
-
-        session["cart"] = {}
+        try:
+            reference = user_supabase_client().rpc("checkout_cart", {
+                "recipient": name, "phone": phone, "address": address,
+            }).execute().data
+            if not isinstance(reference, str) or not reference:
+                raise RuntimeError("주문 결과가 없습니다.")
+        except APIError:
+            current_app.logger.error("주문을 처리하지 못했습니다.")
+            flash("주문을 처리하지 못했습니다. 재고와 장바구니를 확인해 주세요.", "error")
+            return redirect(url_for("shop.view_cart"))
+        except (httpx.HTTPError, RuntimeError):
+            current_app.logger.error("주문 결과를 확인하지 못했습니다.")
+            flash("주문 결과를 확인하지 못했습니다. 다시 시도하기 전에 마이페이지의 주문 내역을 확인해 주세요.", "error")
+            return redirect(url_for("auth.mypage"))
         return redirect(url_for("shop.order_complete", reference=reference))
 
     return render_template("checkout.html", items=items, total=total)
 
 
 @shop.get("/order/<reference>")
+@login_required
 def order_complete(reference):
     """주문 번호로 완료 화면을 보여 줍니다."""
-    order = get_db().execute(
-        """
-        SELECT reference, customer_name, total, created_at
-        FROM orders
-        WHERE reference = ?
-        """,
-        (reference,),
-    ).fetchone()
-
-    if order is None:
+    try:
+        rows = user_supabase_client().table("orders").select(
+            "order_number,recipient_name,total_amount,created_at"
+        ).eq("order_number", reference).eq("profile_id", session["user_id"]).limit(1).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("주문을 조회하지 못했습니다.")
+        abort(503, description="주문을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    if not rows:
         abort(404)
+    return render_template("order_complete.html", order=rows[0])
 
-    return render_template("order_complete.html", order=order)
+
+def get_cart_items():
+    try:
+        rows = user_supabase_client().table("carts").select(
+            "id,quantity,product:products!carts_product_id_fkey"
+            "(id,name,price,sale_price,thumbnail_url,category:categories(name)),"
+            "option:product_options!cart_option_product_fk(id,color,size,additional_price,stock)"
+        ).eq("profile_id", session["user_id"]).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("장바구니를 조회하지 못했습니다.")
+        abort(503, description="장바구니를 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    items = []
+    for row in rows:
+        product, option = row["product"], row["option"]
+        if not product or not option:
+            items.append({
+                "id": row["id"], "name": "판매 중지 상품", "image": None,
+                "category": "", "color": "", "size": "", "stock": 0,
+                "price": 0, "quantity": row["quantity"], "subtotal": 0,
+                "unavailable": True,
+            })
+            continue
+        price = product["sale_price"] if product["sale_price"] is not None else product["price"]
+        price += option["additional_price"]
+        items.append({
+            "id": row["id"], "name": product["name"], "image": product["thumbnail_url"],
+            "category": (product["category"] or {}).get("name", ""),
+            "color": option["color"], "size": option["size"], "stock": option["stock"],
+            "price": price, "quantity": row["quantity"], "subtotal": price * row["quantity"],
+        })
+    return items
 
 
 def get_db():
@@ -373,7 +417,10 @@ def get_featured_products():
         response = (
             create_client(supabase_url, publishable_key)
             .table("products")
-            .select("name, price, sale_price, thumbnail_url, category:categories(name)")
+            .select(
+                "id,name,price,sale_price,thumbnail_url,category:categories(name),"
+                "options:product_options(id,color,size,additional_price,stock)"
+            )
             .eq("is_active", True)
             .eq("is_featured", True)
             .limit(4)
@@ -391,6 +438,7 @@ def get_featured_products():
                     **product,
                     "category": category.get("name", ""),
                     "price": f"{price:,}원",
+                    "options": [option for option in product["options"] if option["stock"] > 0],
                 }
             )
         return products

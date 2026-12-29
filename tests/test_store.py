@@ -1,7 +1,7 @@
-import re
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -19,12 +19,15 @@ class StoreTestCase(unittest.TestCase):
                 "DATABASE": str(self.database),
                 "SUPABASE_URL": "https://example.supabase.co",
                 "SUPABASE_PUBLISHABLE_KEY": "test-publishable-key",
+                "AUTH_SESSION_DIR": str(Path(self.temp_dir.name) / "sessions"),
             }
         )
         self.client = self.app.test_client()
         self.supabase_client = MagicMock()
         self.supabase_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
             {
+                "id": "98a7f391-5080-4e96-96aa-aa9237207d7d",
+                "options": [{"id": "11111111-1111-1111-1111-111111111111", "color": "블랙", "size": "M", "stock": 10, "additional_price": 0}],
                 "name": "베이직 크롭 티셔츠",
                 "price": 29900,
                 "sale_price": 19900,
@@ -32,6 +35,8 @@ class StoreTestCase(unittest.TestCase):
                 "category": {"name": "상의"},
             },
             {
+                "id": "96516bfd-663e-4df8-af73-d25240283dbe",
+                "options": [],
                 "name": "와이드 데님 팬츠",
                 "price": 39900,
                 "sale_price": None,
@@ -39,6 +44,8 @@ class StoreTestCase(unittest.TestCase):
                 "category": {"name": "하의"},
             },
             {
+                "id": "1e7f3ffb-53aa-41c3-9cd5-ec2eeb009700",
+                "options": [],
                 "name": "오버핏 코튼 자켓",
                 "price": 59900,
                 "sale_price": None,
@@ -46,6 +53,8 @@ class StoreTestCase(unittest.TestCase):
                 "category": {"name": "아우터"},
             },
             {
+                "id": "829b84da-6440-4d13-a4e5-b697aa9f2e6a",
+                "options": [],
                 "name": "플로럴 미디 원피스",
                 "price": 45900,
                 "sale_price": None,
@@ -92,7 +101,8 @@ class StoreTestCase(unittest.TestCase):
         select = self.supabase_client.table.return_value.select
         self.supabase_client.table.assert_called_once_with("products")
         select.assert_called_once_with(
-            "name, price, sale_price, thumbnail_url, category:categories(name)"
+            "id,name,price,sale_price,thumbnail_url,category:categories(name),"
+            "options:product_options(id,color,size,additional_price,stock)"
         )
         query = select.return_value
         query.eq.assert_called_once_with("is_active", True)
@@ -113,68 +123,93 @@ class StoreTestCase(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
 
-    def test_checkout_saves_order_with_shipping_and_clears_cart(self):
-        token = self.csrf_token()
-        self.client.post("/cart/add/4", data={"csrf_token": token})
+    def test_cart_and_checkout_require_login(self):
+        self.assertEqual(self.client.get("/cart").location, "/auth/login?error=login_required")
+        self.assertEqual(self.client.get("/checkout").location, "/auth/login?error=login_required")
+        self.assertEqual(self.client.get("/order/example").location, "/auth/login?error=login_required")
 
-        cart_response = self.client.get("/cart")
-        self.assertIn("32,000원".encode(), cart_response.data)
-
-        response = self.client.post(
-            "/checkout",
-            data={
-                "csrf_token": token,
-                "name": "홍길동",
-                "phone": "010-1234-5678",
-                "address": "서울시 마포구",
-            },
-        )
-        self.assertEqual(response.status_code, 302)
-        order_url = response.headers["Location"]
-        self.assertRegex(order_url, re.compile(r"/order/[A-Za-z0-9_-]+$"))
-
-        complete = self.client.get(order_url)
-        self.assertEqual(complete.status_code, 200)
-        self.assertIn("홍길동".encode(), complete.data)
-        self.assertIn("32,000원".encode(), complete.data)
-        self.assertEqual(self.client.get("/cart").status_code, 200)
-        self.assertIn("장바구니가 비어 있어요.".encode(), self.client.get("/cart").data)
-
-    def test_checkout_rejects_missing_delivery_details(self):
-        token = self.csrf_token()
-        self.client.post("/cart/add/1", data={"csrf_token": token})
-
-        response = self.client.post(
-            "/checkout",
-            data={"csrf_token": token, "name": "", "phone": "", "address": ""},
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("모두 입력해 주세요.".encode(), response.data)
-
-    def test_checkout_rejects_cart_quantity_above_inventory(self):
+    def test_add_to_cart_uses_selected_option_and_user_identity(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
-            store_session["cart"] = {"4": 13}
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        options = MagicMock()
+        carts = MagicMock()
+        user_client.table.side_effect = lambda name: {"product_options": options, "carts": carts}[name]
+        options.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{"stock": 2}]
+        carts.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+        product_id = "98a7f391-5080-4e96-96aa-aa9237207d7d"
+        option_id = "11111111-1111-1111-1111-111111111111"
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.post(f"/cart/add/{product_id}", data={
+                "csrf_token": token, "option_id": option_id,
+            })
+        self.assertEqual(response.location, "/")
+        carts.insert.assert_called_once_with({
+            "profile_id": "user-1", "product_id": product_id,
+            "option_id": option_id, "quantity": 1,
+        })
 
-        response = self.client.post(
-            "/checkout",
-            data={
-                "csrf_token": token,
-                "name": "홍길동",
-                "phone": "010-1234-5678",
-                "address": "서울시 마포구",
-            },
-        )
-
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers["Location"], "/cart")
-        connection = sqlite3.connect(self.database)
-        try:
-            self.assertEqual(connection.execute("SELECT stock FROM inventory WHERE id = 4").fetchone()[0], 12)
+    def test_checkout_uses_user_client_and_atomic_checkout_rpc(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.rpc.return_value.execute.return_value.data = "order-123"
+        items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000}]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items):
+            response = self.client.post("/checkout", data={
+                "csrf_token": token, "name": "홍길동",
+                "phone": "010-1234-5678", "address": "서울시 마포구",
+            })
+        self.assertEqual(response.location, "/order/order-123")
+        user_client.rpc.assert_called_once_with("checkout_cart", {
+            "recipient": "홍길동", "phone": "010-1234-5678", "address": "서울시 마포구",
+        })
+        with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
-        finally:
-            connection.close()
+
+    def test_unavailable_cart_item_can_be_removed_but_not_ordered(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        query = user_client.table.return_value.select.return_value.eq.return_value.execute
+        query.return_value.data = [{
+            "id": "11111111-1111-1111-1111-111111111111",
+            "quantity": 1, "product": None, "option": None,
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            cart = self.client.get("/cart")
+            checkout = self.client.post("/checkout", data={
+                "csrf_token": token, "name": "홍길동",
+                "phone": "010-1234-5678", "address": "서울시 마포구",
+            })
+        self.assertEqual(cart.status_code, 200)
+        self.assertIn("판매 중지 상품".encode(), cart.data)
+        self.assertEqual(checkout.location, "/cart")
+        user_client.rpc.assert_not_called()
+
+    def test_order_lookup_uses_authenticated_profile(self):
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        result.return_value.data = []
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.get("/order/other-order")
+        self.assertEqual(response.status_code, 404)
+        query = user_client.table.return_value.select.return_value.eq.return_value
+        query.eq.assert_called_once_with("profile_id", "user-1")
 
     def test_existing_database_gets_order_reference_migration(self):
         legacy_database = Path(self.temp_dir.name) / "legacy.sqlite"
