@@ -522,7 +522,9 @@ class AuthTestCase(unittest.TestCase):
             self.assertIn(text, html)
         self.assertLess(html.index("ORDER-0"), html.index("ORDER-8"))
         self.assertEqual(html.count(">환불 신청</button>"), 1)
-        self.assertIn(f'/mypage/orders/{orders[4]["id"]}/refund', html)
+        self.assertIn(f'/order/{orders[4]["id"]}/refund', html)
+        for category in ("단순변심", "상품불량", "배송오류", "사이즈불일치", "기타"):
+            self.assertIn(f'<option value="{category}">{category}</option>', html)
         self.assertIn('id="orders-panel" role="tabpanel"', html)
         self.assertIn("접수만으로 실제 결제가 취소되지는 않습니다", html)
 
@@ -553,7 +555,8 @@ class AuthTestCase(unittest.TestCase):
         self.assertEqual(client.table.call_count, 2)
         client.table.assert_called_with("refunds")
         client.table.return_value.select.assert_called_with(
-            "id,created_at,amount,status,order:orders!refunds_order_id_fkey(order_number)"
+            "id,order_id,category,reason,created_at,amount,status,"
+            "order:orders!refunds_order_id_fkey(order_number,status)"
         )
         query.eq.assert_called_with("profile_id", "user-1")
         query.eq.return_value.order.assert_called_with("created_at", desc=True)
@@ -620,32 +623,129 @@ class AuthTestCase(unittest.TestCase):
         self.assertIn("ORDER-1".encode(), response.data)
         self.assertIn("검토중".encode(), response.data)
 
-    def test_refund_request_checks_csrf_reason_and_rpc_result(self):
+    def test_mypage_allows_retry_of_existing_refund(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
         order_id = "11111111-1111-4111-8111-111111111111"
-        path = f"/mypage/orders/{order_id}/refund"
+        order = {"id": order_id, "order_number": "ORDER-1", "status": "delivered",
+                 "created_at": "2026-12-29", "total_amount": 43000, "items": []}
+        refund = {"id": "refund-1", "order_id": order_id, "category": "상품불량",
+                  "reason": "손상", "status": "requested", "created_at": "2026-12-29",
+                  "amount": 0, "order": {"order_number": "ORDER-1", "status": "delivered"}}
+        with patch("routes.auth.get_orders", return_value=[order]), \
+             patch("routes.auth.get_refunds", return_value=[refund]):
+            html = self.client.get("/mypage?tab=orders").get_data(as_text=True)
+        self.assertIn("기존 신청 다시 처리", html)
+        self.assertIn("상품불량 · 손상", html)
+        self.assertIn("환불 금액: 계산 중", html)
+        self.assertNotIn(">환불 신청</button>", html)
+
+    def test_refund_request_checks_csrf_ownership_and_reason(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        path = f"/order/{order_id}/refund"
         self.post("/auth/login", email="test@example.com", password="secret123")
         self.assertEqual(self.client.post(path, data={"reason": "사유"}).status_code, 400)
         client = Mock()
+        orders, refunds = Mock(), Mock()
+        client.table.side_effect = lambda name: {"orders": orders, "refunds": refunds}[name]
+        order_result = orders.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        pending_result = refunds.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        order_result.return_value.data = []
         with patch("routes.auth.user_supabase_client", return_value=client), \
              patch("routes.auth.authenticated_user", return_value=None), \
              patch("routes.auth.has_email_identity", return_value=True):
-            self.post(path, reason="  ")
-            self.post(path, reason="a" * 1001)
+            self.post(path, category="기타", reason="사유")
+            refunds.select.assert_not_called()
+            order_result.return_value.data = [{"id": order_id, "status": "paid"}]
+            self.post(path, category="기타", reason="사유")
+            refunds.select.assert_not_called()
+            order_result.return_value.data = [{"id": order_id, "status": "delivered"}]
+            pending_result.return_value.data = []
+            self.post(path, category="기타", reason="  ")
+            self.post(path, category="기타", reason="a" * 1001)
+            self.post(path, category="잘못된 분류", reason="사유")
+            refunds.insert.assert_not_called()
             client.rpc.assert_not_called()
+            orders.select.return_value.eq.return_value.eq.assert_called_with("profile_id", "user-1")
+
+    def test_refund_insert_finalize_and_retry_existing(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        path = f"/order/{order_id}/refund"
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        client = Mock()
+        orders, refunds = Mock(), Mock()
+        client.table.side_effect = lambda name: {"orders": orders, "refunds": refunds}[name]
+        orders.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"id": order_id, "status": "delivered"}
+        ]
+        pending_result = refunds.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        pending_result.return_value.data = []
+        refunds.insert.return_value.execute.return_value.data = [{"id": "refund-1"}]
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("routes.auth.authenticated_user", return_value=None), \
+             patch("routes.auth.has_email_identity", return_value=True):
             client.rpc.return_value.execute.return_value.data = True
-            response = self.post(path, reason="  사이즈 문제  ")
+            response = self.post(path, category="사이즈불일치", reason="  사이즈 문제  ")
             self.assertEqual(response.location, "/mypage?tab=orders")
+            refunds.insert.assert_called_once_with({
+                "profile_id": "user-1", "order_id": order_id,
+                "category": "사이즈불일치", "reason": "사이즈 문제",
+            })
             client.rpc.assert_called_once_with(
-                "request_order_refund", {"p_order_id": order_id, "p_reason": "사이즈 문제"}
+                "finalize_order_refund", {"p_order_id": order_id, "p_refund_id": "refund-1"}
             )
             self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            pending_result.return_value.data = [{"id": "refund-1"}]
+            refunds.insert.reset_mock()
+            client.rpc.reset_mock()
+            response = self.post(path, category="기타", reason="다른 사유")
+            self.assertIn("이미 신청된 환불".encode(), self.client.get(response.location).data)
+            refunds.insert.assert_not_called()
+            client.rpc.assert_not_called()
             client.rpc.return_value.execute.return_value.data = False
-            response = self.post(path, reason="사유")
-            self.assertIn("환불을 신청할 수 없는 주문".encode(), self.client.get(response.location).data)
+            response = self.post(path, retry="1")
+            self.assertIn("환불 신청을 처리할 수 없습니다".encode(), self.client.get(response.location).data)
+            refunds.insert.assert_not_called()
+            client.rpc.assert_called_with(
+                "finalize_order_refund", {"p_order_id": order_id, "p_refund_id": "refund-1"}
+            )
             client.rpc.return_value.execute.side_effect = httpx.ConnectError("failure")
             with self.assertLogs(self.app.logger, level="ERROR"):
-                response = self.post(path, reason="사유")
-            self.assertIn("다시 시도하기 전에 주문 상태".encode(), self.client.get(response.location).data)
+                response = self.post(path, retry="1")
+            self.assertIn("기존 신청을 다시 처리".encode(), self.client.get(response.location).data)
+            client.rpc.return_value.execute.side_effect = None
+            client.rpc.return_value.execute.return_value.data = True
+            response = self.post(path, retry="1")
+            self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            refunds.insert.assert_not_called()
+
+    def test_refund_finalize_failure_recovers_saved_request(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        path = f"/order/{order_id}/refund"
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        client = Mock()
+        orders, refunds = Mock(), Mock()
+        client.table.side_effect = lambda name: {"orders": orders, "refunds": refunds}[name]
+        orders.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"id": order_id, "status": "delivered"}
+        ]
+        pending = refunds.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        pending.return_value.data = []
+        refunds.insert.return_value.execute.return_value.data = [{"id": "refund-1"}]
+        client.rpc.return_value.execute.side_effect = httpx.ConnectError("failure")
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("routes.auth.authenticated_user", return_value=None), \
+             patch("routes.auth.has_email_identity", return_value=True):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.post(path, category="상품불량", reason="불량")
+            html = self.client.get(response.location).get_data(as_text=True)
+            self.assertIn("기존 신청을 다시 처리", html)
+            self.assertNotIn("환불 신청이 접수되었습니다", html)
+            pending.return_value.data = [{"id": "refund-1"}]
+            client.rpc.return_value.execute.side_effect = None
+            client.rpc.return_value.execute.return_value.data = True
+            response = self.post(path, retry="1")
+            self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            refunds.insert.assert_called_once()
 
     def test_mypage_reports_missing_profile_and_backend_failure(self):
         self.post("/auth/login", email="test@example.com", password="secret123")

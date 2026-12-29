@@ -46,6 +46,7 @@ REFUND_STATUS_BADGES = {
     "approved": ("승인됨", "text-bg-success"),
     "rejected": ("반려됨", "text-bg-secondary"),
 }
+REFUND_CATEGORIES = ("단순변심", "상품불량", "배송오류", "사이즈불일치", "기타")
 
 
 class FileSessionStore:
@@ -653,6 +654,9 @@ def mypage():
         "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
         orders=orders, status_badges=ORDER_STATUS_BADGES, orders_error=orders_error,
         refunds=refunds, refund_status_badges=REFUND_STATUS_BADGES, refunds_error=refunds_error,
+        refund_categories=REFUND_CATEGORIES,
+        pending_refunds={refund["order_id"]: refund for refund in (refunds or [])
+                         if refund.get("status") == "requested" and refund.get("order_id")},
     )
     return response, 503 if orders_error or refunds_error else 200
 
@@ -687,7 +691,8 @@ def get_orders():
 
 def get_refunds():
     return get_user_history(
-        "refunds", "id,created_at,amount,status,order:orders!refunds_order_id_fkey(order_number)"
+        "refunds", "id,order_id,category,reason,created_at,amount,status,"
+        "order:orders!refunds_order_id_fkey(order_number,status)"
     )
 
 
@@ -707,27 +712,64 @@ def get_user_history(table, columns):
 
 
 @auth.post("/mypage/orders/<uuid:order_id>/refund")
+@auth.post("/order/<uuid:order_id>/refund")
 @login_required
 def request_refund(order_id):
-    reason = request.form.get("reason", "").strip()
-    if not reason or len(reason) > 1000:
-        flash("환불 사유를 1자 이상 1000자 이내로 입력해 주세요.", "error")
-        return redirect(url_for("auth.mypage", tab="orders"))
+    order_id = str(order_id)
+    user_id = session["user_id"]
+    retry = request.form.get("retry") == "1"
     try:
-        result = user_supabase_client().rpc(
-            "request_order_refund", {"p_order_id": str(order_id), "p_reason": reason}
+        client = user_supabase_client()
+        orders = client.table("orders").select("id,status").eq("id", order_id).eq(
+            "profile_id", user_id
+        ).limit(1).execute().data
+        if not orders or orders[0]["status"] != "delivered":
+            flash("배송 완료된 본인 주문만 환불을 신청할 수 있습니다.", "error")
+            return redirect(url_for("auth.mypage", tab="orders"))
+        pending = client.table("refunds").select("id").eq("order_id", order_id).eq(
+            "profile_id", user_id
+        ).eq("status", "requested").limit(1).execute().data
+        if pending:
+            if not retry:
+                flash("이미 신청된 환불이 있습니다. 기존 신청을 다시 처리해 주세요.", "error")
+                return redirect(url_for("auth.mypage", tab="orders"))
+            if len(pending) != 1 or not pending[0].get("id"):
+                current_app.logger.error("기존 환불 신청을 확인하지 못했습니다.")
+                flash("기존 환불 신청을 확인하지 못했습니다. 다시 시도해 주세요.", "error")
+                return redirect(url_for("auth.mypage", tab="orders"))
+            refund_id = pending[0]["id"]
+        else:
+            if retry:
+                flash("다시 처리할 환불 신청을 찾을 수 없습니다.", "error")
+                return redirect(url_for("auth.mypage", tab="orders"))
+            category = request.form.get("category", "")
+            reason = request.form.get("reason", "").strip()
+            if category not in REFUND_CATEGORIES or not reason or len(reason) > 1000:
+                flash("환불 사유 분류와 1000자 이내의 상세 사유를 입력해 주세요.", "error")
+                return redirect(url_for("auth.mypage", tab="orders"))
+            created = client.table("refunds").insert({
+                "profile_id": user_id, "order_id": order_id,
+                "category": category, "reason": reason,
+            }).execute().data
+            if not isinstance(created, list) or len(created) != 1 or not created[0].get("id"):
+                current_app.logger.error("환불 신청 저장 결과를 확인하지 못했습니다.")
+                flash("신청 저장 결과를 확인하지 못했습니다. 내역 확인 후 다시 시도해 주세요.", "error")
+                return redirect(url_for("auth.mypage", tab="orders"))
+            refund_id = created[0]["id"]
+        result = client.rpc(
+            "finalize_order_refund", {"p_order_id": order_id, "p_refund_id": refund_id}
         ).execute().data
     except (APIError, httpx.HTTPError):
         current_app.logger.error("환불 신청 처리 결과를 확인하지 못했습니다.")
-        flash("처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 주문 상태를 확인해 주세요.", "error")
+        flash("처리 결과를 확인하지 못했습니다. 신청 내역 확인 후 기존 신청을 다시 처리해 주세요.", "error")
         return redirect(url_for("auth.mypage", tab="orders"))
     if result is True:
         flash("환불 신청이 접수되었습니다. 실제 결제 취소는 이루어지지 않았습니다.", "success")
     elif result is False:
-        flash("환불을 신청할 수 없는 주문입니다. 주문 상태를 확인해 주세요.", "error")
+        flash("환불 신청을 처리할 수 없습니다. 주문 상태와 기존 신청을 확인해 주세요.", "error")
     else:
         current_app.logger.error("환불 신청 응답을 확인하지 못했습니다.")
-        flash("처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 주문 상태를 확인해 주세요.", "error")
+        flash("처리 결과를 확인하지 못했습니다. 신청 내역 확인 후 기존 신청을 다시 처리해 주세요.", "error")
     return redirect(url_for("auth.mypage", tab="orders"))
 
 
