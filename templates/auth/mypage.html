@@ -4,17 +4,17 @@
 {% block auth_content %}
 <ul class="nav nav-tabs" id="mypage-tabs" role="tablist">
   <li class="nav-item" role="presentation">
-    <button class="nav-link active" id="profile-tab" data-bs-toggle="tab" data-bs-target="#profile-panel" type="button" role="tab" aria-controls="profile-panel" aria-selected="true">내 정보</button>
+    <button class="nav-link {{ 'active' if request.args.get('tab') != 'orders' }}" id="profile-tab" data-bs-toggle="tab" data-bs-target="#profile-panel" type="button" role="tab" aria-controls="profile-panel" aria-selected="{{ 'false' if request.args.get('tab') == 'orders' else 'true' }}">내 정보</button>
   </li>
   <li class="nav-item" role="presentation">
-    <button class="nav-link" id="orders-tab" data-bs-toggle="tab" data-bs-target="#orders-panel" type="button" role="tab" aria-controls="orders-panel" aria-selected="false">주문 내역</button>
+    <button class="nav-link {{ 'active' if request.args.get('tab') == 'orders' }}" id="orders-tab" data-bs-toggle="tab" data-bs-target="#orders-panel" type="button" role="tab" aria-controls="orders-panel" aria-selected="{{ 'true' if request.args.get('tab') == 'orders' else 'false' }}">주문 내역</button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link" id="refunds-tab" data-bs-toggle="tab" data-bs-target="#refunds-panel" type="button" role="tab" aria-controls="refunds-panel" aria-selected="false">환불 내역</button>
   </li>
 </ul>
 <div class="tab-content pt-4">
-  <section class="tab-pane fade show active" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" tabindex="0">
+  <section class="tab-pane fade {{ 'show active' if request.args.get('tab') != 'orders' }}" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" tabindex="0">
     {% if account_error %}
       <p class="text-danger" role="alert">회원 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
     {% elif not profile %}
@@ -66,8 +66,51 @@
       <button class="btn btn-outline-dark" type="submit">로그아웃</button>
     </form>
   </section>
-  <section class="tab-pane fade" id="orders-panel" role="tabpanel" aria-labelledby="orders-tab" tabindex="0">
-    <p>아직 주문 내역이 없습니다.</p>
+  <section class="tab-pane fade {{ 'show active' if request.args.get('tab') == 'orders' }}" id="orders-panel" role="tabpanel" aria-labelledby="orders-tab" tabindex="0">
+    {% if orders_error or orders is not defined %}
+      <p class="text-danger" role="alert">주문 내역을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
+    {% elif not orders %}
+      <p>아직 주문 내역이 없습니다.</p>
+    {% else %}
+      {% for order in orders %}
+        <article class="border rounded p-3 mb-3">
+          <div class="d-flex justify-content-between gap-2 flex-wrap mb-2">
+            <strong class="text-break">{{ order.order_number }}</strong>
+            <span class="badge text-bg-{{ status_badges[order.status][1] }}">{{ status_badges[order.status][0] }}</span>
+          </div>
+          <p class="mb-1">주문 일시: {{ order.created_at }}</p>
+          <p>총 금액: {% if order.status == 'pending' %}확인 중{% else %}{{ format_price(order.total_amount) }}원{% endif %}</p>
+          <details>
+            <summary>상세보기</summary>
+            {% if order['items'] %}
+              <ul class="list-unstyled mt-3 mb-0">
+                {% for item in order['items'] %}
+                  <li class="border-top py-2">
+                    <strong>{{ item.product_name }}</strong>
+                    <div>색상: {{ item.color or '없음' }} / 사이즈: {{ item.size or '없음' }}</div>
+                    <div>수량: {{ item.quantity }}개 / 단가: {{ format_price(item.price) }}원</div>
+                  </li>
+                {% endfor %}
+              </ul>
+            {% else %}
+              <p class="text-danger mt-2">주문 상품 정보를 불러오지 못했습니다.</p>
+            {% endif %}
+          </details>
+          {% if order.status == 'delivered' %}
+            <button class="btn btn-outline-dark btn-sm mt-3" type="button" data-bs-toggle="collapse" data-bs-target="#refund-{{ order.id }}" aria-expanded="false" aria-controls="refund-{{ order.id }}">환불 신청</button>
+            <div class="collapse mt-3" id="refund-{{ order.id }}">
+              <form method="post" action="{{ url_for('auth.request_refund', order_id=order.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <label class="form-label" for="reason-{{ order.id }}">환불 사유</label>
+                <textarea class="form-control mb-2" id="reason-{{ order.id }}" name="reason" maxlength="1000" required></textarea>
+                <p class="small text-secondary">주문 전체 금액에 대한 신청이며, 접수만으로 실제 결제가 취소되지는 않습니다.</p>
+                <button class="btn btn-dark btn-sm" type="submit">신청 접수</button>
+              </form>
+            </div>
+          {% endif %}
+        </article>
+      {% endfor %}
+    {% endif %}
   </section>
   <section class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
     <p>아직 환불 내역이 없습니다.</p>

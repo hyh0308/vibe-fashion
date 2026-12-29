@@ -19,6 +19,8 @@ from supabase import ClientOptions, create_client
 from supabase_auth import SyncSupportedStorage
 from supabase_auth.errors import AuthError
 
+from routes.order_status import ORDER_STATUS_BADGES
+
 
 auth = Blueprint("auth", __name__)
 
@@ -623,7 +625,20 @@ def mypage():
     except (AuthError, httpx.HTTPError, RuntimeError):
         current_app.logger.error("계정의 인증 방식을 확인하지 못했습니다.")
         return render_template("auth/mypage.html", profile=profile, password_error=True), 503
-    return render_template("auth/mypage.html", profile=profile, can_change_password=has_email_identity(user))
+    try:
+        orders = get_orders()
+        if any(order["status"] not in ORDER_STATUS_BADGES for order in orders):
+            raise ValueError("알 수 없는 주문 상태")
+    except (APIError, httpx.HTTPError, ValueError):
+        current_app.logger.error("주문 내역을 조회하지 못했습니다.")
+        return render_template(
+            "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
+            orders_error=True,
+        ), 503
+    return render_template(
+        "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
+        orders=orders, status_badges=ORDER_STATUS_BADGES,
+    )
 
 
 def authenticated_user():
@@ -645,6 +660,47 @@ def get_profile():
         "id", session["user_id"]
     ).limit(1).execute().data
     return profiles[0] if profiles else None
+
+
+def get_orders():
+    client = user_supabase_client()
+    orders = []
+    page_size = 500
+    while True:
+        page = client.table("orders").select(
+            "id,order_number,created_at,total_amount,status,"
+            "items:order_items(product_name,color,size,quantity,price)"
+        ).eq("profile_id", session["user_id"]).order("created_at", desc=True).order(
+            "id", desc=True
+        ).range(len(orders), len(orders) + page_size - 1).execute().data
+        orders.extend(page)
+        if len(page) < page_size:
+            return orders
+
+
+@auth.post("/mypage/orders/<uuid:order_id>/refund")
+@login_required
+def request_refund(order_id):
+    reason = request.form.get("reason", "").strip()
+    if not reason or len(reason) > 1000:
+        flash("환불 사유를 1자 이상 1000자 이내로 입력해 주세요.", "error")
+        return redirect(url_for("auth.mypage", tab="orders"))
+    try:
+        result = user_supabase_client().rpc(
+            "request_order_refund", {"p_order_id": str(order_id), "p_reason": reason}
+        ).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("환불 신청 처리 결과를 확인하지 못했습니다.")
+        flash("처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 주문 상태를 확인해 주세요.", "error")
+        return redirect(url_for("auth.mypage", tab="orders"))
+    if result is True:
+        flash("환불 신청이 접수되었습니다. 실제 결제 취소는 이루어지지 않았습니다.", "success")
+    elif result is False:
+        flash("환불을 신청할 수 없는 주문입니다. 주문 상태를 확인해 주세요.", "error")
+    else:
+        current_app.logger.error("환불 신청 응답을 확인하지 못했습니다.")
+        flash("처리 결과를 확인하지 못했습니다. 다시 시도하기 전에 주문 상태를 확인해 주세요.", "error")
+    return redirect(url_for("auth.mypage", tab="orders"))
 
 
 @auth.post("/mypage/profile")

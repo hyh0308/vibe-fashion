@@ -24,24 +24,13 @@ from postgrest.exceptions import APIError
 from supabase import ClientOptions, SupabaseException, create_client
 
 from routes.auth import login_required, user_supabase_client
+from routes.order_status import ORDER_STATUS_BADGES
 from routes.payment import PaymentProblem, process_test_payment
 
 shop = Blueprint("shop", __name__)
 
 FREE_SHIPPING_THRESHOLD = 50000
 SHIPPING_FEE = 3000
-ORDER_STATUS_BADGES = {
-    "pending": ("결제대기", "secondary"),
-    "paid": ("결제완료", "primary"),
-    "preparing": ("상품준비중", "primary"),
-    "shipped": ("배송중", "info"),
-    "delivered": ("배송완료", "success"),
-    "refund_requested": ("환불신청됨", "warning"),
-    "refunded": ("환불완료", "warning"),
-    "cancelled": ("주문취소", "secondary"),
-    "unpaid": ("미결제", "secondary"),
-}
-
 # 처음 실행할 때 보여 줄 예시 상품 네 개입니다.
 PRODUCTS = [
     {

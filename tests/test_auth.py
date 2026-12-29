@@ -15,7 +15,7 @@ from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
 from app import RedactingRequestHandler, create_app
-from routes.auth import FileSessionStore, get_profile, user_supabase_client
+from routes.auth import FileSessionStore, get_orders, get_profile, user_supabase_client
 
 
 class AuthTestCase(unittest.TestCase):
@@ -69,6 +69,9 @@ class AuthTestCase(unittest.TestCase):
         })
         profile_patcher.start()
         self.addCleanup(profile_patcher.stop)
+        orders_patcher = patch("routes.auth.get_orders", return_value=[])
+        orders_patcher.start()
+        self.addCleanup(orders_patcher.stop)
 
     def post(self, url, **data):
         self.client.get("/auth/login")
@@ -469,6 +472,94 @@ class AuthTestCase(unittest.TestCase):
             self.assertIn(text, html)
         self.assertNotIn("이 페이지는 실습이 진행되며 내용이 채워집니다", html)
         self.assertIn('action="/mypage/profile"', html)
+
+    def test_orders_query_is_scoped_and_sorted(self):
+        client = Mock()
+        query = client.table.return_value.select.return_value
+        sorted_query = query.eq.return_value.order.return_value.order.return_value
+        sorted_query.range.return_value.execute.side_effect = [
+            SimpleNamespace(data=[{"id": str(index)} for index in range(500)]),
+            SimpleNamespace(data=[{"id": "last"}]),
+        ]
+        with self.app.test_request_context("/mypage"):
+            from flask import session
+            session["user_id"] = "user-1"
+            with patch("routes.auth.user_supabase_client", return_value=client):
+                self.assertEqual(len(get_orders()), 501)
+        self.assertEqual(client.table.call_count, 2)
+        self.assertEqual(query.eq.call_count, 2)
+        query.eq.assert_called_with("profile_id", "user-1")
+        query.eq.return_value.order.assert_called_with("created_at", desc=True)
+        query.eq.return_value.order.return_value.order.assert_called_with("id", desc=True)
+        self.assertEqual(sorted_query.range.call_args_list[0].args, (0, 499))
+        self.assertEqual(sorted_query.range.call_args_list[1].args, (500, 999))
+
+    def test_mypage_displays_orders_and_only_delivered_refund_form(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        statuses = {
+            "pending": ("결제대기", "secondary"), "paid": ("결제완료", "primary"),
+            "preparing": ("상품준비중", "primary"), "shipped": ("배송중", "info"),
+            "delivered": ("배송완료", "success"), "cancelled": ("주문취소", "secondary"),
+            "refund_requested": ("환불신청됨", "warning"), "refunded": ("환불완료", "warning"),
+            "unpaid": ("미결제", "secondary"),
+        }
+        orders = [{
+            "id": f"11111111-1111-4111-8111-{index:012d}", "order_number": f"ORDER-{index}",
+            "status": status, "created_at": "2026-12-29T10:00:00Z", "total_amount": 43000,
+            "items": [{"product_name": "티셔츠", "color": "블랙", "size": "M", "quantity": 2, "price": 20000}],
+        } for index, status in enumerate(statuses)]
+        with patch("routes.auth.get_orders", return_value=orders):
+            response = self.client.get("/mypage?tab=orders")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for label, color in statuses.values():
+            self.assertIn(f'<span class="badge text-bg-{color}">{label}</span>', html)
+        for text in ("ORDER-0", "ORDER-8", "2026-12-29T10:00:00Z", "43,000원",
+                     "티셔츠", "블랙", "M", "수량: 2개", "20,000원", "상세보기"):
+            self.assertIn(text, html)
+        self.assertLess(html.index("ORDER-0"), html.index("ORDER-8"))
+        self.assertEqual(html.count(">환불 신청</button>"), 1)
+        self.assertIn(f'/mypage/orders/{orders[4]["id"]}/refund', html)
+        self.assertIn('id="orders-panel" role="tabpanel"', html)
+        self.assertIn("접수만으로 실제 결제가 취소되지는 않습니다", html)
+
+    def test_mypage_reports_order_query_errors(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        for result in (httpx.ConnectError("failure"), [{"status": "unknown"}]):
+            with self.subTest(result=result), self.assertLogs(self.app.logger, level="ERROR"):
+                with patch("routes.auth.get_orders", side_effect=result if isinstance(result, Exception) else None,
+                           return_value=result):
+                    response = self.client.get("/mypage?tab=orders")
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("주문 내역을 불러오지 못했습니다".encode(), response.data)
+                self.assertNotIn("아직 주문 내역이 없습니다".encode(), response.data)
+
+    def test_refund_request_checks_csrf_reason_and_rpc_result(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        path = f"/mypage/orders/{order_id}/refund"
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        self.assertEqual(self.client.post(path, data={"reason": "사유"}).status_code, 400)
+        client = Mock()
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("routes.auth.authenticated_user", return_value=None), \
+             patch("routes.auth.has_email_identity", return_value=True):
+            self.post(path, reason="  ")
+            self.post(path, reason="a" * 1001)
+            client.rpc.assert_not_called()
+            client.rpc.return_value.execute.return_value.data = True
+            response = self.post(path, reason="  사이즈 문제  ")
+            self.assertEqual(response.location, "/mypage?tab=orders")
+            client.rpc.assert_called_once_with(
+                "request_order_refund", {"p_order_id": order_id, "p_reason": "사이즈 문제"}
+            )
+            self.assertIn("환불 신청이 접수되었습니다".encode(), self.client.get(response.location).data)
+            client.rpc.return_value.execute.return_value.data = False
+            response = self.post(path, reason="사유")
+            self.assertIn("환불을 신청할 수 없는 주문".encode(), self.client.get(response.location).data)
+            client.rpc.return_value.execute.side_effect = httpx.ConnectError("failure")
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.post(path, reason="사유")
+            self.assertIn("다시 시도하기 전에 주문 상태".encode(), self.client.get(response.location).data)
 
     def test_mypage_reports_missing_profile_and_backend_failure(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
