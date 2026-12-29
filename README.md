@@ -103,9 +103,10 @@ Callback URL을 등록하세요.
 
 더미 결제는 별도 테스트 Supabase DB에서만 사용할 수 있습니다. 테스트 DB에 필요한
 기본 테이블과 데이터를 준비하고 `supabase/migrations/202612290001_checkout.sql`,
-`supabase/migrations/202612290002_checkout_memo.sql`을 순서대로 적용하세요.
-이 변경은 기존 인증 사용자의 직접 주문 INSERT 권한을 제거하고, RLS를 적용하는
-전용 비로그인 역할과 원자적 주문 함수를 추가합니다.
+`supabase/migrations/202612290002_checkout_memo.sql`,
+`supabase/migrations/202612290003_create_pending_order.sql`을 순서대로 적용하세요.
+마지막 변경은 테스트 DB에만 사용자 JWT와 RLS를 적용한 pending 주문 생성 권한을
+추가합니다. 운영 DB에는 적용하지 마세요.
 `SUPABASE_URL` 및 `CHECKOUT_TEST_SUPABASE_URL`을 테스트 DB 주소로,
 `CHECKOUT_PRODUCTION_SUPABASE_URL`을 다른 운영 DB 주소로 설정해야 결제 버튼이
 활성화됩니다. 세 주소의 구성이 올바르지 않으면 결제가 차단됩니다. 테스트 주문도
@@ -113,8 +114,12 @@ Callback URL을 등록하세요.
 정보가 없어 자동 이전하지 않습니다.
 
 장바구니와 주문에는 로그인이 필요하고, 상품에는 재고가 있는 옵션이 있어야 합니다.
-주문 함수는 상품 가격과 재고를 서버에서 다시 확인하고, 주문·재고 차감·장바구니
-삭제를 하나의 트랜잭션으로 처리합니다. 데모 주문은 실제 결제하지 않습니다.
+`POST /order/create`는 `name`, `phone`, `address`를 JSON 또는 폼으로 받으며
+로그인과 CSRF 토큰을 요구합니다. 테스트 DB에서 사용자 JWT와 RLS로 장바구니와
+배송 정보를 검증하고 금액이 0인 pending 주문과 현재 가격의 상품 내역을 한
+트랜잭션으로 생성합니다. 이 API는 재고 차감·장바구니 삭제·결제를 하지 않습니다.
+별도 더미 결제 함수는 주문·재고 차감·장바구니 삭제를 한 트랜잭션으로 처리하며
+실제 결제하지 않습니다.
 `POST /cart/add`는 로그인 세션과 CSRF 토큰을 요구하며 `option_id`와 `quantity`를
 JSON 또는 폼으로 받습니다. JSON 요청은 `X-CSRF-Token` 헤더를 사용합니다. 같은
 옵션의 수량은 누적되며, 한 옵션은 장바구니에 최대 99개까지 담을 수 있습니다.

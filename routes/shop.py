@@ -74,7 +74,7 @@ PRODUCTS = [
 @shop.before_app_request
 def protect_forms():
     """POST 요청에 세션별 CSRF 토큰이 있는지 확인합니다."""
-    if request.method == "POST" and request.endpoint != "shop.add_to_cart_api":
+    if request.method == "POST" and request.endpoint not in ("shop.add_to_cart_api", "shop.create_order_api"):
         if not valid_csrf_token():
             abort(400, description="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요.")
 
@@ -468,6 +468,54 @@ def delete_cart_item_api(cart_id):
     return jsonify(success=True)
 
 
+def test_checkout_enabled():
+    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].rstrip("/")
+    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].rstrip("/")
+    current_url = current_app.config["SUPABASE_URL"].rstrip("/")
+    return bool(test_url and production_url and test_url != production_url and current_url == test_url)
+
+
+@shop.post("/order/create")
+@login_required
+def create_order_api():
+    if not valid_csrf_token():
+        return jsonify(success=False, message="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요."), 400
+    if not test_checkout_enabled():
+        return jsonify(success=False, message="주문 생성은 별도 테스트 환경에서만 이용할 수 있습니다."), 403
+    data = request.get_json(silent=True) if request.is_json else request.form
+    if not isinstance(data, Mapping):
+        return jsonify(success=False, message="배송 정보를 확인해 주세요."), 400
+    name, phone, address = data.get("name"), data.get("phone"), data.get("address")
+    if not all(isinstance(value, str) for value in (name, phone, address)):
+        return jsonify(success=False, message="배송 정보를 확인해 주세요."), 400
+    try:
+        rows = user_supabase_client().rpc("create_pending_order", {
+            "recipient": name, "phone": phone, "address": address,
+        }).execute().data
+    except APIError as error:
+        messages = {
+            "ORDER_EMPTY_CART": ("장바구니가 비어 있습니다.", 400),
+            "ORDER_INVALID_DELIVERY": ("배송 정보를 확인해 주세요.", 400),
+            "ORDER_INVALID_CART": ("상품 수량과 재고를 확인해 주세요.", 409),
+        }
+        if error.code == "P0001" and error.message in messages:
+            message, status = messages[error.message]
+            return jsonify(success=False, message=message), status
+        current_app.logger.error("주문 생성 요청이 거부되었습니다.")
+        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
+    except httpx.HTTPError:
+        current_app.logger.error("주문 생성 결과를 확인하지 못했습니다.")
+        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
+        current_app.logger.error("주문 생성 결과가 유효하지 않습니다.")
+        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
+    order_id, order_number = rows[0].get("order_id"), rows[0].get("order_number")
+    if not isinstance(order_id, str) or not order_id or not isinstance(order_number, str) or not order_number:
+        current_app.logger.error("주문 생성 결과가 유효하지 않습니다.")
+        return jsonify(success=False, message="주문 생성 결과를 확인하지 못했습니다. 중복 생성 방지를 위해 관리자에게 문의해 주세요."), 503
+    return jsonify(success=True, order_id=order_id, order_number=order_number), 201
+
+
 @shop.route("/checkout", methods=["GET", "POST"])
 @shop.route("/order/checkout", methods=["GET", "POST"])
 @login_required
@@ -486,12 +534,7 @@ def checkout():
 
     subtotal = sum(item["subtotal"] for item in items)
     total = subtotal + (0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE)
-    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].rstrip("/")
-    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].rstrip("/")
-    current_url = current_app.config["SUPABASE_URL"].rstrip("/")
-    payment_enabled = bool(
-        test_url and production_url and test_url != production_url and current_url == test_url
-    )
+    payment_enabled = test_checkout_enabled()
 
     if request.method == "POST":
         if not payment_enabled:

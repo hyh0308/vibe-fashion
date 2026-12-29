@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import httpx
+from postgrest.exceptions import APIError
 
 from app import create_app
 from routes.shop import get_cart_items
@@ -303,6 +304,78 @@ class StoreTestCase(unittest.TestCase):
         with patch("routes.auth.user_supabase_client"), \
              patch("routes.shop.get_cart_items", return_value=[]):
             self.assertEqual(self.client.get("/order/checkout").location, "/cart")
+
+    def test_create_order_requires_login_csrf_and_test_environment(self):
+        self.assertEqual(self.client.post("/order/create", json={}).location,
+                         "/auth/login?error=login_required")
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            self.assertEqual(self.client.post("/order/create", json={}).status_code, 400)
+            self.app.config["CHECKOUT_TEST_SUPABASE_URL"] = ""
+            response = self.client.post("/order/create", json={}, headers={"X-CSRF-Token": token})
+            self.assertEqual(response.status_code, 403)
+        user_client.rpc.assert_not_called()
+
+    def test_create_order_uses_user_jwt_rpc_and_ignores_forged_fields(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.rpc.return_value.execute.return_value.data = [{
+            "order_id": "order-id", "order_number": "order-number",
+        }]
+        payload = {
+            "name": "홍길동", "phone": "010-1234-5678", "address": "서울시 마포구",
+            "profile_id": "another-user", "price": 0, "quantity": 1000,
+        }
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            response = self.client.post("/order/create", json=payload, headers={"X-CSRF-Token": token})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.get_json(), {
+            "success": True, "order_id": "order-id", "order_number": "order-number",
+        })
+        user_client.rpc.assert_called_once_with("create_pending_order", {
+            "recipient": "홍길동", "phone": "010-1234-5678", "address": "서울시 마포구",
+        })
+        user_client.table.assert_not_called()
+
+    def test_create_order_reports_validation_and_uncertain_results(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        execution = user_client.rpc.return_value.execute
+        data = {"name": "홍길동", "phone": "010-1234-5678", "address": "서울시 마포구"}
+        headers = {"X-CSRF-Token": token}
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            self.assertEqual(self.client.post("/order/create", json=[], headers=headers).status_code, 400)
+            self.assertEqual(self.client.post("/order/create", json={**data, "name": None}, headers=headers).status_code, 400)
+            for message, status in (
+                ("ORDER_EMPTY_CART", 400), ("ORDER_INVALID_DELIVERY", 400), ("ORDER_INVALID_CART", 409),
+            ):
+                execution.side_effect = APIError({"message": message, "code": "P0001", "details": None, "hint": None})
+                self.assertEqual(self.client.post("/order/create", json=data, headers=headers).status_code, status)
+            execution.side_effect = httpx.ConnectError("fake-access-token")
+            with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                response = self.client.post("/order/create", json=data, headers=headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("중복 생성 방지", response.get_json()["message"])
+            self.assertNotIn("fake-access-token", str(logs.output))
+            execution.side_effect = None
+            execution.return_value.data = []
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.client.post("/order/create", data={**data, "csrf_token": token})
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("중복 생성 방지", response.get_json()["message"])
 
     def test_cart_add_api_requires_login_before_csrf(self):
         response = self.client.post("/cart/add", json={"option_id": "missing", "quantity": 1})
