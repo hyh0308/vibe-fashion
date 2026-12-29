@@ -30,6 +30,17 @@ shop = Blueprint("shop", __name__)
 
 FREE_SHIPPING_THRESHOLD = 50000
 SHIPPING_FEE = 3000
+ORDER_STATUS_BADGES = {
+    "pending": ("결제대기", "secondary"),
+    "paid": ("결제완료", "primary"),
+    "preparing": ("상품준비중", "primary"),
+    "shipped": ("배송중", "info"),
+    "delivered": ("배송완료", "success"),
+    "refund_requested": ("환불신청됨", "warning"),
+    "refunded": ("환불완료", "warning"),
+    "cancelled": ("주문취소", "secondary"),
+    "unpaid": ("미결제", "secondary"),
+}
 
 # 처음 실행할 때 보여 줄 예시 상품 네 개입니다.
 PRODUCTS = [
@@ -689,22 +700,25 @@ def order_complete_by_id(order_id):
 def render_completed_order(field, value):
     try:
         rows = user_supabase_client().table("orders").select(
-            "order_number,recipient_name,recipient_phone,shipping_address,status,"
+            "order_number,recipient_name,recipient_phone,shipping_address,status,payment_attempt_id,"
             "total_amount,shipping_fee,created_at,"
             "items:order_items(product_name,color,size,quantity,price)"
-        ).eq(field, value).eq("profile_id", session["user_id"]).in_(
-            "status", ["paid", "unpaid"]
-        ).limit(1).execute().data
+        ).eq(field, value).eq("profile_id", session["user_id"]).limit(1).execute().data
     except (APIError, httpx.HTTPError):
         current_app.logger.error("주문을 조회하지 못했습니다.")
         abort(503, description="주문을 조회하지 못했습니다. 잠시 후 다시 시도해 주세요.")
     if not rows:
         abort(404)
     if not rows[0].get("items"):
-        current_app.logger.error("완료된 주문의 상품 정보를 조회하지 못했습니다.")
+        current_app.logger.error("주문의 상품 정보를 조회하지 못했습니다.")
         abort(503, description="주문 상품을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    status_badge = ORDER_STATUS_BADGES.get(rows[0].get("status"))
+    if not status_badge:
+        current_app.logger.error("주문 상태를 확인하지 못했습니다.")
+        abort(503, description="주문 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.")
     return render_template(
-        "order_complete.html", order=rows[0], test_order=test_checkout_enabled()
+        "order_complete.html", order=rows[0], status_badge=status_badge,
+        test_order=test_checkout_enabled()
     )
 
 

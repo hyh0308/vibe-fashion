@@ -991,7 +991,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.limit.return_value.execute
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
         result.return_value.data = []
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client):
@@ -999,7 +999,7 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         query = user_client.table.return_value.select.return_value.eq.return_value
         query.eq.assert_called_once_with("profile_id", "user-1")
-        query.eq.return_value.in_.assert_called_once_with("status", ["paid", "unpaid"])
+        query.eq.return_value.limit.assert_called_once_with(1)
         user_client.reset_mock()
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client):
@@ -1007,7 +1007,7 @@ class StoreTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         query = user_client.table.return_value.select.return_value.eq.return_value
         query.eq.assert_called_once_with("profile_id", "user-1")
-        query.eq.return_value.in_.assert_called_once_with("status", ["paid", "unpaid"])
+        query.eq.return_value.limit.assert_called_once_with(1)
 
     def test_completed_order_shows_snapshot_delivery_and_navigation(self):
         order_id = "11111111-1111-4111-8111-111111111111"
@@ -1015,7 +1015,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        orders = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.limit.return_value.execute
+        orders = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
         orders.return_value.data = [{
             "order_number": "ORDER-123", "recipient_name": "홍길동", "recipient_phone": "010-1234-5678",
             "shipping_address": "서울시 마포구", "total_amount": 43000, "shipping_fee": 3000,
@@ -1040,6 +1040,50 @@ class StoreTestCase(unittest.TestCase):
             self.assertIn("주문이 접수됐어요", html)
             self.assertIn("실제 결제는 이루어지지 않았습니다", html)
 
+    def test_order_status_badges_and_paid_notice(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        order = {
+            "order_number": "ORDER-123", "recipient_name": "홍길동",
+            "recipient_phone": "010-1234-5678", "shipping_address": "서울시 마포구",
+            "total_amount": 43000, "shipping_fee": 3000, "created_at": "2026-12-29",
+            "status": "paid", "payment_attempt_id": None,
+            "items": [{"product_name": "티셔츠", "color": "블랙", "size": "M", "quantity": 2, "price": 20000}],
+        }
+        result.return_value.data = [order]
+        statuses = {
+            "pending": ("결제대기", "secondary"), "paid": ("결제완료", "primary"),
+            "preparing": ("상품준비중", "primary"), "shipped": ("배송중", "info"),
+            "delivered": ("배송완료", "success"), "refund_requested": ("환불신청됨", "warning"),
+            "refunded": ("환불완료", "warning"), "cancelled": ("주문취소", "secondary"),
+            "unpaid": ("미결제", "secondary"),
+        }
+        notice = "상품 준비가 시작되면 마이페이지에서 배송 상태를 확인하실 수 있습니다"
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client):
+            for status, (label, color) in statuses.items():
+                with self.subTest(status=status):
+                    order["status"] = status
+                    response = self.client.get(f"/order/complete/{order_id}")
+                    self.assertEqual(response.status_code, 200)
+                    html = response.get_data(as_text=True)
+                    self.assertIn(f'<span class="badge text-bg-{color}">{label}</span>', html)
+                    self.assertEqual(notice in html, status == "paid")
+                    if status == "pending":
+                        self.assertNotIn("주문이 완료됐어요", html)
+                        self.assertIn("주문 금액을 확인 중입니다.", html)
+            order["status"] = "pending"
+            order["payment_attempt_id"] = "in-progress"
+            html = self.client.get(f"/order/complete/{order_id}").get_data(as_text=True)
+            self.assertIn("다시 시도하지 말고 관리자에게 문의해 주세요", html)
+            order["status"] = "unknown"
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                self.assertEqual(self.client.get(f"/order/complete/{order_id}").status_code, 503)
+
     def test_completed_order_requires_login_and_reports_missing_items(self):
         order_id = "11111111-1111-4111-8111-111111111111"
         self.assertIn("/auth/login", self.client.get(f"/order/complete/{order_id}").location)
@@ -1047,7 +1091,7 @@ class StoreTestCase(unittest.TestCase):
             store_session["user_id"] = "user-1"
             store_session["auth_session_id"] = "valid-session"
         user_client = MagicMock()
-        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.in_.return_value.limit.return_value.execute
+        result = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
         result.return_value.data = [{"items": []}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
