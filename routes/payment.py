@@ -82,6 +82,28 @@ def cancel_toss_payment(secret_key, payment_key, reason):
         raise PaymentProblem("결제 취소 결과를 확인하지 못했습니다.", 503)
 
 
+def finalize_toss_payment(service, order_id, profile_id, payment_key, amount, memo):
+    try:
+        result = service.rpc("finalize_toss_payment", {
+            "p_order_id": order_id,
+            "p_profile_id": profile_id,
+            "p_payment_key": payment_key,
+            "p_amount": amount,
+            "p_shipping_memo": memo or None,
+        }).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("결제 승인 후 주문 처리를 확인하지 못했습니다.")
+        raise PaymentProblem("주문 처리 결과를 확인하지 못했습니다.", 503)
+    if (
+        not isinstance(result, list) or len(result) != 1
+        or not isinstance(result[0], Mapping)
+        or result[0].get("order_id") != order_id
+        or result[0].get("order_status") != "paid"
+    ):
+        current_app.logger.error("결제 승인 후 주문 처리 결과가 유효하지 않습니다.")
+        raise PaymentProblem("주문 처리 결과를 확인하지 못했습니다.", 503)
+
+
 def _price(value):
     try:
         price = Decimal(str(value))

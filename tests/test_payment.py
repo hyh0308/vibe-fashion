@@ -10,6 +10,7 @@ from routes.payment import (
     TossPaymentProblem,
     cancel_toss_payment,
     confirm_toss_payment,
+    finalize_toss_payment,
     process_test_payment,
 )
 
@@ -164,6 +165,38 @@ class TestPayment(unittest.TestCase):
             with self.assertLogs(self.app.logger, level="ERROR"):
                 with self.assertRaises(PaymentProblem):
                     cancel_toss_payment("test_secret", "payment-1", "order error")
+
+    def test_toss_finalization_uses_atomic_order_rpc_and_checks_result(self):
+        service = MagicMock()
+        service.rpc.return_value.execute.return_value.data = [{
+            "order_id": "order-1", "order_status": "paid",
+        }]
+        finalize_toss_payment(
+            service, "order-1", "user-1", "payment-1", 4500, "문 앞",
+        )
+        service.rpc.assert_called_once_with("finalize_toss_payment", {
+            "p_order_id": "order-1",
+            "p_profile_id": "user-1",
+            "p_payment_key": "payment-1",
+            "p_amount": 4500,
+            "p_shipping_memo": "문 앞",
+        })
+
+    def test_toss_finalization_rejects_unknown_or_invalid_rpc_result(self):
+        service = MagicMock()
+        service.rpc.return_value.execute.return_value.data = []
+        with self.assertLogs(self.app.logger, level="ERROR"):
+            with self.assertRaises(PaymentProblem):
+                finalize_toss_payment(service, "order-1", "user-1", "payment-1", 4500, "")
+
+    def test_toss_finalization_reports_rpc_transport_failure(self):
+        service = MagicMock()
+        service.rpc.return_value.execute.side_effect = httpx.ConnectError("private")
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            with self.assertRaises(PaymentProblem) as failure:
+                finalize_toss_payment(service, "order-1", "user-1", "payment-1", 4500, "")
+        self.assertNotIn("private", failure.exception.message)
+        self.assertNotIn("private", str(logs.output))
 
     def test_success_updates_in_order_and_leaves_other_cart(self):
         self.pay()

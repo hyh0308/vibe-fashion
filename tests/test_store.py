@@ -755,7 +755,7 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items), \
              patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
-             patch("routes.shop.process_test_payment") as payment:
+             patch("routes.shop.finalize_toss_payment") as payment:
             response = self.client.post("/checkout", data={
                 "csrf_token": token, "name": "홍길동",
                 "phone": "010-1234-5678", "address": "서울시 마포구", "memo": "문 앞에 놓아 주세요",
@@ -793,14 +793,16 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
              patch("routes.shop.confirm_toss_payment", return_value=payment) as confirm, \
-             patch("routes.shop.process_test_payment") as finalize:
+             patch("routes.shop.finalize_toss_payment") as finalize:
             response = self.client.get(
                 "/payment/success?paymentKey=payment-1&orderId=order-123&amount=32000"
             )
         self.assertEqual(response.location, f"/order/complete/{order_id}")
         confirm.assert_called_once_with("test_sk_secret", "payment-1", "order-123", 32000)
-        self.assertEqual(finalize.call_args.args[2:5], (order_id, "user-1", ""))
-        self.assertEqual(finalize.call_args.kwargs["toss_payment_key"], "payment-1")
+        self.assertEqual(
+            finalize.call_args.args[1:],
+            (order_id, "user-1", "payment-1", 32000, ""),
+        )
 
     def test_toss_callback_rejects_tampered_amount_before_gateway_confirmation(self):
         order_id = "11111111-1111-4111-8111-111111111111"
@@ -997,7 +999,7 @@ class StoreTestCase(unittest.TestCase):
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items), \
-             patch("routes.shop.process_test_payment") as payment:
+             patch("routes.shop.finalize_toss_payment") as payment:
             page = self.client.get("/order/checkout").get_data(as_text=True)
             self.assertIn('id="checkout-submit" class="btn btn-dark w-100" type="submit" disabled', page)
             self.assertIn("앱의 DB 주소가 테스트 주문 DB와 다릅니다.", page)
@@ -1047,7 +1049,7 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items), \
              patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
-             patch("routes.shop.process_test_payment") as simulated_payment:
+             patch("routes.shop.finalize_toss_payment") as simulated_payment:
             response = self.client.post("/order/checkout", data={
                 "csrf_token": token, "name": "홍길동",
                 "phone": "010-1234-5678", "address": "서울시 마포구",

@@ -30,7 +30,7 @@ from routes.payment import (
     TossPaymentProblem,
     cancel_toss_payment,
     confirm_toss_payment,
-    process_test_payment,
+    finalize_toss_payment,
 )
 
 shop = Blueprint("shop", __name__)
@@ -825,9 +825,9 @@ def toss_payment_success():
 
     memo = session.get("toss_payment_memos", {}).get(order_number, "")
     try:
-        process_test_payment(
-            client, checkout_service_client, order["id"], session["user_id"], memo,
-            toss_payment_key=payment_key,
+        finalize_toss_payment(
+            checkout_service_client(), order["id"], session["user_id"],
+            payment_key, amount, memo,
         )
     except PaymentProblem:
         try:
