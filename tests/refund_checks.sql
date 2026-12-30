@@ -30,6 +30,8 @@ INSERT INTO public.order_items (order_id, product_name, quantity, price)
 SELECT order_id, 'test A', 2, 10000 FROM refund_cases WHERE with_item;
 INSERT INTO public.order_items (order_id, product_name, quantity, price)
 SELECT order_id, 'test B', 1, 5000 FROM refund_cases WHERE with_item;
+UPDATE public.orders SET status = 'paid'
+WHERE id = (SELECT order_id FROM refund_cases WHERE with_item ORDER BY category LIMIT 1);
 SET LOCAL session_replication_role = 'origin';
 GRANT SELECT ON refund_cases TO authenticated;
 SET LOCAL ROLE authenticated;

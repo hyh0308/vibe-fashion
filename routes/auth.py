@@ -45,11 +45,12 @@ MESSAGES = {
 AUTH_SESSION_TTL = 30 * 24 * 60 * 60
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 REFUND_STATUS_BADGES = {
-    "requested": ("검토중", "refund-status-requested"),
-    "approved": ("승인됨", "text-bg-success"),
-    "rejected": ("반려됨", "text-bg-secondary"),
+    "requested": ("환불 진행중", "refund-status-requested"),
+    "approved": ("환불 완료", "text-bg-success"),
+    "rejected": ("환불 반려", "text-bg-secondary"),
 }
 REFUND_CATEGORIES = ("단순변심", "상품불량", "배송오류", "사이즈불일치", "기타")
+REFUND_ELIGIBLE_ORDER_STATUSES = frozenset({"paid", "preparing", "shipped", "delivered"})
 DEMO_ORDER_TRANSITIONS = {
     "unpaid": ("paid", "모의 결제 완료"),
     "paid": ("preparing", "상품 준비중"),
@@ -666,13 +667,14 @@ def mypage():
     demo_orders_enabled = test_payment_ready()
     if not orders_error and not refunds_error:
         for order in orders:
-            if order["status"] == "delivered" and order["id"] not in pending_refunds:
+            if (order["status"] in REFUND_ELIGIBLE_ORDER_STATUSES
+                    and order["id"] not in pending_refunds):
                 refund_previews[order["id"]] = refund_preview(order)
     response = render_template(
         "auth/mypage.html", profile=profile, can_change_password=has_email_identity(user),
         orders=orders, status_badges=ORDER_STATUS_BADGES, orders_error=orders_error,
         refunds=refunds, refund_status_badges=REFUND_STATUS_BADGES, refunds_error=refunds_error,
-        refund_categories=REFUND_CATEGORIES,
+        refund_categories=REFUND_CATEGORIES, refund_eligible_statuses=REFUND_ELIGIBLE_ORDER_STATUSES,
         pending_refunds=pending_refunds, refund_previews=refund_previews,
         demo_orders_enabled=demo_orders_enabled, demo_order_transitions=DEMO_ORDER_TRANSITIONS,
     )
@@ -767,8 +769,8 @@ def request_refund(order_id):
         orders = client.table("orders").select("id,status").eq("id", order_id).eq(
             "profile_id", user_id
         ).limit(1).execute().data
-        if not orders or orders[0]["status"] != "delivered":
-            flash("배송 완료된 본인 주문만 환불을 신청할 수 있습니다.", "error")
+        if not orders or orders[0]["status"] not in REFUND_ELIGIBLE_ORDER_STATUSES:
+            flash("결제 완료된 본인 주문만 환불을 신청할 수 있습니다.", "error")
             return redirect(url_for("auth.mypage", tab="orders"))
         pending = client.table("refunds").select("id").eq("order_id", order_id).eq(
             "profile_id", user_id
@@ -867,6 +869,46 @@ def advance_demo_order(order_id):
     else:
         flash(f"테스트 주문을 '{label}' 상태로 변경했습니다. 실제 결제나 배송은 이루어지지 않습니다.", "success")
     return redirect(url_for("auth.mypage", tab="orders"))
+
+
+@auth.post("/mypage/refunds/<uuid:refund_id>/complete-demo")
+@login_required
+def complete_demo_refund(refund_id):
+    from routes.shop import checkout_service_client, test_payment_ready
+
+    if not test_payment_ready():
+        abort(404)
+
+    refund_id = str(refund_id)
+    user_id = session["user_id"]
+    try:
+        refunds = user_supabase_client().table("refunds").select("id").eq(
+            "id", refund_id
+        ).eq("profile_id", user_id).eq("status", "requested").limit(1).execute().data
+        if not refunds:
+            flash("진행 중인 본인 테스트 환불을 찾을 수 없습니다.", "error")
+            return redirect(url_for("auth.mypage", tab="refunds"))
+        if (not isinstance(refunds, list) or len(refunds) != 1
+                or not isinstance(refunds[0], Mapping) or refunds[0].get("id") != refund_id):
+            current_app.logger.error("테스트 환불 조회 결과를 확인하지 못했습니다.")
+            flash("테스트 환불 조회 결과를 확인하지 못했습니다.", "error")
+            return redirect(url_for("auth.mypage", tab="refunds"))
+        result = checkout_service_client().rpc(
+            "complete_test_refund", {"p_refund_id": refund_id}
+        ).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("테스트 환불 완료 결과를 확인하지 못했습니다.")
+        flash("테스트 환불 완료 결과를 확인하지 못했습니다. 내역을 새로고침해 주세요.", "error")
+        return redirect(url_for("auth.mypage", tab="refunds"))
+
+    if result is True:
+        flash("테스트 환불을 완료 처리했습니다. 실제 환불은 실행되지 않았습니다.", "success")
+    elif result is False:
+        flash("테스트 환불을 완료 처리할 수 없습니다. 상태를 새로고침해 주세요.", "error")
+    else:
+        current_app.logger.error("테스트 환불 완료 응답을 확인하지 못했습니다.")
+        flash("테스트 환불 완료 결과를 확인하지 못했습니다. 내역을 새로고침해 주세요.", "error")
+    return redirect(url_for("auth.mypage", tab="refunds"))
 
 
 @auth.post("/mypage/profile")

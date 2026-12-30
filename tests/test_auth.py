@@ -501,7 +501,7 @@ class AuthTestCase(unittest.TestCase):
         self.assertEqual(sorted_query.range.call_args_list[0].args, (0, 499))
         self.assertEqual(sorted_query.range.call_args_list[1].args, (500, 999))
 
-    def test_mypage_displays_orders_and_only_delivered_refund_form(self):
+    def test_mypage_displays_orders_and_refund_form_for_paid_orders(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
         statuses = {
             "pending": ("결제대기", "secondary"), "paid": ("결제완료", "primary"),
@@ -528,8 +528,9 @@ class AuthTestCase(unittest.TestCase):
                      "티셔츠", "블랙", "M", "수량: 2개", "20,000원", "상세보기"):
             self.assertIn(text, html)
         self.assertLess(html.index("ORDER-0"), html.index("ORDER-8"))
-        self.assertEqual(html.count(">환불 신청</button>"), 1)
-        self.assertIn(f'/order/{orders[4]["id"]}/refund', html)
+        self.assertEqual(html.count(">환불 신청</button>"), 4)
+        for index in (1, 2, 3, 4):
+            self.assertIn(f'/order/{orders[index]["id"]}/refund', html)
         self.assertIn('data-bs-toggle="modal"', html)
         self.assertIn('data-shipping="3000"', html)
         self.assertIn("예상 환불 금액", html)
@@ -618,11 +619,51 @@ class AuthTestCase(unittest.TestCase):
         for text in ("2026-12-29T10:00:00Z", "ORDER-NEW", "43,000원", "ORDER-OLD", "0원"):
             self.assertIn(text, html)
         self.assertLess(html.index("ORDER-NEW"), html.index("ORDER-OLD"))
-        for badge in ('class="badge refund-status-requested">검토중',
-                      'class="badge text-bg-success">승인됨',
-                      'class="badge text-bg-secondary">반려됨'):
+        for badge in ('class="badge refund-status-requested">환불 진행중',
+                      'class="badge text-bg-success">환불 완료',
+                      'class="badge text-bg-secondary">환불 반려'):
             self.assertIn(badge, html)
         self.assertNotIn("아직 환불 내역이 없습니다", html)
+
+    def test_demo_refund_completion_button_is_test_only(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        refund = {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "order_id": "11111111-1111-4111-8111-111111111111",
+            "created_at": "2026-12-29T10:00:00Z", "amount": 1000,
+            "status": "requested",
+            "order": {"order_number": "ORDER-1", "status": "refund_requested"},
+        }
+        with patch("routes.auth.get_refunds", return_value=[refund]), \
+             patch("routes.shop.test_payment_ready", return_value=True):
+            page = self.client.get("/mypage?tab=refunds").get_data(as_text=True)
+        self.assertIn("테스트: 환불 완료 처리", page)
+
+        with patch("routes.auth.get_refunds", return_value=[refund]), \
+             patch("routes.shop.test_payment_ready", return_value=False):
+            page = self.client.get("/mypage?tab=refunds").get_data(as_text=True)
+        self.assertNotIn("테스트: 환불 완료 처리", page)
+
+    def test_demo_refund_completion_requires_owned_pending_request_and_test_database(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        refund_id = "22222222-2222-4222-8222-222222222222"
+        path = f"/mypage/refunds/{refund_id}/complete-demo"
+        client, service_client = Mock(), Mock()
+        client.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"id": refund_id}
+        ]
+        service_client.rpc.return_value.execute.return_value.data = True
+        with patch("routes.shop.test_payment_ready", return_value=True), \
+             patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("routes.shop.checkout_service_client", return_value=service_client):
+            response = self.post(path)
+            self.assertEqual(response.location, "/mypage?tab=refunds")
+            service_client.rpc.assert_called_once_with(
+                "complete_test_refund", {"p_refund_id": refund_id}
+            )
+            with patch("routes.shop.test_payment_ready", return_value=False):
+                response = self.post(path)
+        self.assertEqual(response.status_code, 404)
 
     def test_mypage_reports_refund_errors_without_hiding_orders(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
@@ -658,7 +699,7 @@ class AuthTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("주문 내역을 불러오지 못했습니다".encode(), response.data)
         self.assertIn("ORDER-1".encode(), response.data)
-        self.assertIn("검토중".encode(), response.data)
+        self.assertIn("환불 진행중".encode(), response.data)
 
     def test_mypage_allows_retry_of_existing_refund(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
@@ -692,7 +733,7 @@ class AuthTestCase(unittest.TestCase):
              patch("routes.auth.has_email_identity", return_value=True):
             self.post(path, category="기타", reason="사유")
             refunds.select.assert_not_called()
-            order_result.return_value.data = [{"id": order_id, "status": "paid"}]
+            order_result.return_value.data = [{"id": order_id, "status": "pending"}]
             self.post(path, category="기타", reason="사유")
             refunds.select.assert_not_called()
             order_result.return_value.data = [{"id": order_id, "status": "delivered"}]
@@ -712,7 +753,7 @@ class AuthTestCase(unittest.TestCase):
         orders, refunds = Mock(), Mock()
         client.table.side_effect = lambda name: {"orders": orders, "refunds": refunds}[name]
         orders.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
-            {"id": order_id, "status": "delivered"}
+            {"id": order_id, "status": "paid"}
         ]
         pending_result = refunds.select.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute
         pending_result.return_value.data = []
@@ -788,7 +829,9 @@ class AuthTestCase(unittest.TestCase):
         self.post("/auth/login", email="test@example.com", password="secret123")
         order_id = "11111111-1111-4111-8111-111111111111"
         order = {"id": order_id, "order_number": "ORDER-1", "status": "paid",
-                 "created_at": "2026-12-29", "total_amount": 3000, "items": []}
+                 "created_at": "2026-12-29", "total_amount": 3000,
+                 "shipping_fee_text": "0",
+                 "items": [{"price": 3000, "price_text": "3000", "quantity": 1}]}
         with patch("routes.auth.get_orders", return_value=[order]), \
              patch("routes.shop.test_payment_ready", return_value=True):
             page = self.client.get("/mypage?tab=orders").get_data(as_text=True)
