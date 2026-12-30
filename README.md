@@ -49,6 +49,17 @@ gunicorn app:app
 python -m unittest discover -s tests -v
 ```
 
+## 관리자 대시보드
+
+`/admin`은 `profiles.role`이 `admin`인 계정만 접근할 수 있습니다. 전체 통계는
+`supabase/migrations/202612300004_admin_dashboard.sql`을 해당 Supabase DB에 적용한
+후 조회할 수 있습니다. 이 마이그레이션은 일반 사용자의 프로필 수정 권한을
+이름과 전화번호로 제한하며, 관리자 여부를 DB에서도 확인합니다. 적용 전에 기존
+관리자 권한이 올바르게 부여되었는지 확인하세요. 기존 관리자 권한은 자동으로
+회수하지 않습니다.
+
+오늘은 한국 시간의 주문 생성일 기준입니다. 상품·주문·환불 관리 메뉴는 준비 중입니다.
+
 ## 이메일 인증 설정
 
 `.env`에 `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, 고정된 `SECRET_KEY`,

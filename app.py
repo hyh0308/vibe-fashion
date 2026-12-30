@@ -1,16 +1,18 @@
 import os
 import secrets
 import tempfile
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
-from flask import Flask, abort, current_app, g, redirect, session, url_for
+from flask import Flask, abort, current_app, g, make_response, redirect, render_template, session, url_for
 from postgrest.exceptions import APIError
 from werkzeug.serving import WSGIRequestHandler
 
 from routes.auth import auth, login_required, user_supabase_client
+from routes.order_status import ORDER_STATUS_BADGES
 from routes.session import SQLiteSessionInterface
 from routes.shop import shop, initialize_database
 
@@ -33,6 +35,19 @@ def admin_required(view):
         return view(*args, **kwargs)
 
     return wrapped
+
+
+def admin_dashboard_data():
+    data = user_supabase_client().rpc("admin_dashboard").execute().data
+    if not isinstance(data, dict) or not isinstance(data.get("recent_orders"), list):
+        raise ValueError("Invalid admin dashboard response")
+    data["today_sales"] = Decimal(data["today_sales"])
+    for order in data["recent_orders"]:
+        order["total_amount"] = Decimal(order["total_amount"])
+    for field in ("today_orders", "pending_refunds", "total_members"):
+        if not isinstance(data[field], int) or isinstance(data[field], bool) or data[field] < 0:
+            raise ValueError("Invalid admin dashboard count")
+    return data
 
 
 class RedactingRequestHandler(WSGIRequestHandler):
@@ -107,7 +122,16 @@ def create_app(test_config=None):
     @login_required
     @admin_required
     def admin_dashboard():
-        return "관리자 대시보드 (준비 중)"
+        try:
+            data = admin_dashboard_data()
+        except (APIError, httpx.HTTPError, InvalidOperation, KeyError, TypeError, ValueError):
+            current_app.logger.error("관리자 대시보드 데이터를 조회하지 못했습니다.")
+            abort(503, description="관리자 대시보드 데이터를 조회하지 못했습니다.")
+        response = make_response(render_template(
+            "admin/dashboard.html", dashboard=data, status_badges=ORDER_STATUS_BADGES
+        ))
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     return app
 
