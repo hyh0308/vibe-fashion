@@ -62,6 +62,8 @@ python -m unittest discover -s tests -v
 오늘은 한국 시간의 주문 생성일 기준입니다. 상품 관리(`/admin/products`)에는
 `supabase/migrations/202612300005_admin_products.sql`이 추가로 필요합니다. 상품
 재고는 모든 옵션 재고의 합계이며 가격은 기본가입니다. 주문·환불 관리 메뉴는 준비 중입니다.
+신규 상품 등록에는 `supabase/migrations/202612300006_admin_create_product.sql`이
+필요합니다. 등록된 상품은 옵션과 재고를 추가하기 전까지 구매할 수 없습니다.
 
 ## 이메일 인증 설정
 

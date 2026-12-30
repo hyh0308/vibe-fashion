@@ -1,11 +1,15 @@
 {% extends "admin/base.html" %}
 {% block title %}상품 관리 | VIBE-FASHION{% endblock %}
 {% block admin_content %}
-<h1 class="h3 mb-1">상품 관리</h1>
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-1">
+  <h1 class="h3 mb-0">상품 관리</h1>
+  <button class="btn btn-dark" type="button" data-bs-toggle="modal" data-bs-target="#create-product-modal">신규 상품 등록</button>
+</div>
 <p class="text-secondary small mb-4">가격은 기본가이며, 재고는 모든 옵션의 합계입니다.</p>
+<div class="alert d-none" id="product-list-message" role="status"></div>
 <div class="card">
   <div class="card-body">
-    <div class="table-responsive">
+    <div class="table-responsive" id="product-list">
       <table class="table align-middle mb-0">
         <thead><tr><th>이름</th><th>카테고리</th><th>가격</th><th>재고</th><th>활성상태</th></tr></thead>
         <tbody>
@@ -25,4 +29,58 @@
     </div>
   </div>
 </div>
+<div class="modal fade" id="create-product-modal" tabindex="-1" aria-labelledby="create-product-title" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-scrollable">
+    <div class="modal-content">
+      <form id="create-product-form" method="post" action="{{ url_for('create_admin_product') }}">
+        <div class="modal-header">
+          <h2 class="modal-title fs-5" id="create-product-title">신규 상품 등록</h2>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="닫기"></button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="alert alert-danger d-none" id="create-product-error" role="alert"></div>
+          <div class="mb-3">
+            <label class="form-label" for="product-name">이름</label>
+            <input class="form-control" id="product-name" name="name" maxlength="100" required>
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="product-category">카테고리</label>
+            <select class="form-select" id="product-category" name="category_id" required>
+              <option value="">카테고리를 선택해 주세요</option>
+              {% for category in categories %}<option value="{{ category.id }}">{{ category.name }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="row">
+            <div class="col-sm-6 mb-3">
+              <label class="form-label" for="product-price">정가</label>
+              <input class="form-control" id="product-price" name="price" type="number" min="0" step="any" required>
+            </div>
+            <div class="col-sm-6 mb-3">
+              <label class="form-label" for="product-sale-price">판매가 (선택)</label>
+              <input class="form-control" id="product-sale-price" name="sale_price" type="number" min="0" step="any">
+            </div>
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="product-description">설명</label>
+            <textarea class="form-control" id="product-description" name="description" rows="3" maxlength="5000" required></textarea>
+          </div>
+          <div class="mb-3">
+            <label class="form-label" for="product-image-url">이미지 URL</label>
+            <input class="form-control" id="product-image-url" name="image_url" type="url" maxlength="2048" required>
+          </div>
+          <p class="small text-secondary mb-0">등록 후 옵션과 재고가 없으면 구매할 수 없습니다.</p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-outline-dark" type="button" data-bs-dismiss="modal">취소</button>
+          <button class="btn btn-dark" id="create-product-submit" type="submit">등록</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+<noscript><p class="text-danger mt-3">상품을 등록하려면 JavaScript를 켜 주세요.</p></noscript>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/admin_products.js') }}" defer></script>
 {% endblock %}

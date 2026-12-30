@@ -1,13 +1,16 @@
 import os
+import re
 import secrets
 import tempfile
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 from dotenv import load_dotenv
-from flask import Flask, abort, current_app, g, make_response, redirect, render_template, session, url_for
+from flask import Flask, abort, current_app, g, jsonify, make_response, redirect, render_template, request, session, url_for
 from postgrest.exceptions import APIError
 from werkzeug.serving import WSGIRequestHandler
 
@@ -68,6 +71,42 @@ def admin_products_data():
         if not product["price"].is_finite() or product["price"] < 0:
             raise ValueError("Invalid admin product price")
     return products
+
+
+def admin_product_categories():
+    categories = []
+    offset = 0
+    while True:
+        rows = user_supabase_client().table("categories").select("id,name").order("id").range(
+            offset, offset + 499
+        ).execute().data
+        if not isinstance(rows, list):
+            raise ValueError("Invalid categories response")
+        categories.extend(rows)
+        if len(rows) < 500:
+            return categories
+        offset += 500
+
+
+def product_prices(price_text, sale_price_text):
+    try:
+        if len(price_text) > 100 or len(sale_price_text) > 100:
+            raise ValueError("Invalid product price")
+        price = Decimal(price_text)
+        sale_price = Decimal(sale_price_text) if sale_price_text else None
+        if (
+            not price.is_finite() or price <= 0 or price.adjusted() > 131071
+            or price.as_tuple().exponent < -16383
+            or (sale_price is not None and (
+                not sale_price.is_finite() or sale_price < 0 or sale_price > price
+                or sale_price.adjusted() > 131071
+                or sale_price.as_tuple().exponent < -16383
+            ))
+        ):
+            raise ValueError("Invalid product price")
+    except InvalidOperation as error:
+        raise ValueError("Invalid product price") from error
+    return price, sale_price
 
 
 class RedactingRequestHandler(WSGIRequestHandler):
@@ -159,12 +198,67 @@ def create_app(test_config=None):
     def admin_products():
         try:
             products = admin_products_data()
+            categories = admin_product_categories()
         except (APIError, httpx.HTTPError, InvalidOperation, KeyError, TypeError, ValueError):
             current_app.logger.error("관리자 상품 목록을 조회하지 못했습니다.")
             abort(503, description="상품 목록을 불러오지 못했습니다.")
-        response = make_response(render_template("admin/products.html", products=products))
+        response = make_response(render_template(
+            "admin/products.html", products=products, categories=categories
+        ))
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.post("/admin/products")
+    @login_required
+    @admin_required
+    def create_admin_product():
+        name = request.form.get("name", "").strip()
+        category_id = request.form.get("category_id", "").strip()
+        description = request.form.get("description", "").strip()
+        image_url = request.form.get("image_url", "").strip()
+        try:
+            price, sale_price = product_prices(
+                request.form.get("price", "").strip(),
+                request.form.get("sale_price", "").strip(),
+            )
+        except ValueError:
+            return jsonify(success=False, message="정가는 0보다 커야 하며 판매가는 0 이상 정가 이하여야 합니다."), 400
+        try:
+            parsed_url = urlsplit(image_url)
+            parsed_url.port
+            valid_url = (
+                parsed_url.scheme in ("http", "https") and bool(parsed_url.hostname)
+                and not parsed_url.username and not parsed_url.password
+                and not any(character.isspace() for character in image_url)
+            )
+        except ValueError:
+            valid_url = False
+        if (
+            not name or len(name) > 100 or not description or len(description) > 5000
+            or not re.fullmatch(r"-?(0|[1-9][0-9]{0,18})", category_id)
+            or not -9223372036854775808 <= int(category_id) <= 9223372036854775807
+            or not valid_url or len(image_url) > 2048
+        ):
+            return jsonify(success=False, message="이름, 카테고리, 설명과 이미지 URL을 확인해 주세요."), 400
+        try:
+            result = user_supabase_client().rpc("admin_create_product", {
+                "p_name": name,
+                "p_category_id": int(category_id),
+                "p_price": str(price),
+                "p_sale_price": str(sale_price) if sale_price is not None else None,
+                "p_description": description,
+                "p_image_url": image_url,
+            }).execute().data
+            UUID(str(result))
+        except APIError as error:
+            if error.code in ("22023", "23503", "23514"):
+                return jsonify(success=False, message="상품 입력값 또는 카테고리를 확인해 주세요."), 400
+            current_app.logger.error("관리자 상품 등록 결과를 확인하지 못했습니다.")
+            return jsonify(success=False, message="등록 결과를 확인하지 못했습니다. 목록을 새로고침해 확인해 주세요."), 503
+        except (httpx.HTTPError, ValueError, TypeError):
+            current_app.logger.error("관리자 상품 등록 결과를 확인하지 못했습니다.")
+            return jsonify(success=False, message="등록 결과를 확인하지 못했습니다. 목록을 새로고침해 확인해 주세요."), 503
+        return jsonify(success=True), 201
 
     return app
 

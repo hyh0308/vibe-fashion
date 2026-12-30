@@ -14,7 +14,7 @@ import httpx
 from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
-from app import RedactingRequestHandler, admin_required, create_app
+from app import RedactingRequestHandler, admin_product_categories, admin_required, create_app
 from routes.auth import FileSessionStore, get_orders, get_profile, get_refunds, refund_preview, user_supabase_client
 
 
@@ -578,7 +578,8 @@ class AuthTestCase(unittest.TestCase):
             {"name": "<비활성>", "category": None, "price": "25000", "stock": 0, "is_active": False},
         ]
         with patch("routes.auth.user_supabase_client", return_value=client), \
-             patch("app.user_supabase_client", return_value=client):
+             patch("app.user_supabase_client", return_value=client), \
+             patch("app.admin_product_categories", return_value=[{"id": 1, "name": "상의"}]):
             response = self.client.get("/admin/products")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
@@ -597,6 +598,81 @@ class AuthTestCase(unittest.TestCase):
             client.rpc.return_value.execute.side_effect = httpx.ConnectError("unavailable")
             with self.assertLogs(self.app.logger, level="ERROR"):
                 self.assertEqual(self.client.get("/admin/products").status_code, 503)
+
+    def test_create_admin_product_requires_login_admin_and_csrf(self):
+        with self.client.session_transaction() as browser_session:
+            browser_session["csrf_token"] = "test-csrf"
+        response = self.client.post("/admin/products", data={"csrf_token": "test-csrf"})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(urlsplit(response.location).path, "/auth/login")
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = "user-1"
+            browser_session["auth_session_id"] = "test-session"
+        client = Mock()
+        client.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"role": "user"}
+        ]
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("app.user_supabase_client", return_value=client):
+            self.assertEqual(self.client.post("/admin/products").status_code, 400)
+            self.assertEqual(self.client.post(
+                "/admin/products", data={"csrf_token": "test-csrf"}
+            ).status_code, 403)
+        client.rpc.assert_not_called()
+
+    def test_admin_product_categories_reads_all_pages(self):
+        client = Mock()
+        category_query = client.table.return_value.select.return_value.order.return_value.range.return_value
+        category_query.execute.side_effect = [
+            Mock(data=[{"id": index, "name": "category"} for index in range(500)]),
+            Mock(data=[{"id": 500, "name": "last"}]),
+        ]
+        with patch("app.user_supabase_client", return_value=client):
+            self.assertEqual(len(admin_product_categories()), 501)
+        ranges = client.table.return_value.select.return_value.order.return_value.range.call_args_list
+        self.assertEqual([call.args for call in ranges], [(0, 499), (500, 999)])
+
+    def test_create_admin_product_validates_and_submits_prices(self):
+        with self.client.session_transaction() as browser_session:
+            browser_session.update(user_id="user-1", auth_session_id="test-session", csrf_token="test-csrf")
+        client = Mock()
+        client.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"role": "admin"}
+        ]
+        client.rpc.return_value.execute.return_value.data = "11111111-1111-4111-8111-111111111111"
+        form = {
+            "csrf_token": "test-csrf", "name": " 셔츠 ", "category_id": "1",
+            "price": "12000", "sale_price": "", "description": " 상품 설명 ",
+            "image_url": "https://example.com/image.jpg",
+        }
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("app.user_supabase_client", return_value=client):
+            response = self.client.post("/admin/products", data=form)
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.get_json(), {"success": True})
+            client.rpc.assert_called_once_with("admin_create_product", {
+                "p_name": "셔츠", "p_category_id": 1, "p_price": "12000", "p_sale_price": None,
+                "p_description": "상품 설명", "p_image_url": "https://example.com/image.jpg",
+            })
+            client.rpc.reset_mock()
+            response = self.client.post("/admin/products", data={**form, "sale_price": "0"})
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(client.rpc.call_args.args[1]["p_sale_price"], "0")
+            for changes in (
+                {"price": "0"}, {"price": "-1"}, {"price": "NaN"}, {"price": "Infinity"},
+                {"price": "1e999999"}, {"sale_price": "-1"}, {"sale_price": "12001"},
+                {"sale_price": "NaN"}, {"name": " "}, {"category_id": "abc"},
+                {"image_url": "javascript:alert(1)"}, {"description": ""},
+            ):
+                with self.subTest(changes=changes):
+                    client.rpc.reset_mock()
+                    self.assertEqual(self.client.post("/admin/products", data={**form, **changes}).status_code, 400)
+                    client.rpc.assert_not_called()
+            client.rpc.return_value.execute.side_effect = httpx.ConnectError("unavailable")
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                response = self.client.post("/admin/products", data=form)
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("결과를 확인하지 못했습니다", response.get_json()["message"])
 
     def test_admin_route_reports_profile_lookup_failure(self):
         with self.client.session_transaction() as browser_session:
