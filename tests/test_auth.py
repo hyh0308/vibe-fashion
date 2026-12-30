@@ -14,7 +14,7 @@ import httpx
 from supabase_auth import SyncGoTrueClient
 from supabase_auth.errors import AuthApiError
 
-from app import RedactingRequestHandler, create_app
+from app import RedactingRequestHandler, admin_required, create_app
 from routes.auth import FileSessionStore, get_orders, get_profile, get_refunds, refund_preview, user_supabase_client
 
 
@@ -465,6 +465,61 @@ class AuthTestCase(unittest.TestCase):
         client.table.assert_called_once_with("profiles")
         client.table.return_value.select.assert_called_once_with("full_name,email,phone")
         client.table.return_value.select.return_value.eq.assert_called_once_with("id", "user-1")
+
+    def test_admin_requires_login_even_when_used_alone(self):
+        with self.app.test_request_context("/"):
+            response = admin_required(lambda: "allowed")()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.location, "/auth/login")
+
+    def test_admin_route_redirects_without_login(self):
+        response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(urlsplit(response.location).path, "/auth/login")
+
+    def test_admin_route_rejects_missing_auth_session(self):
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = "user-1"
+        with patch("app.user_supabase_client") as profile_client:
+            response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(urlsplit(response.location).path, "/auth/login")
+        profile_client.assert_not_called()
+
+    def test_admin_route_checks_current_user_role(self):
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = "user-1"
+            browser_session["auth_session_id"] = "test-session"
+        for profiles, expected in (
+            ([], 403), ([{"role": None}], 403), ([{"role": "user"}], 403), ([{"role": "admin"}], 200)
+        ):
+            with self.subTest(profiles=profiles):
+                client = Mock()
+                query = client.table.return_value.select.return_value.eq.return_value
+                query.limit.return_value.execute.return_value.data = profiles
+                with patch("routes.auth.user_supabase_client", return_value=client), \
+                     patch("app.user_supabase_client", return_value=client):
+                    response = self.client.get("/admin")
+                self.assertEqual(response.status_code, expected)
+                if expected == 200:
+                    self.assertEqual(response.get_data(as_text=True), "관리자 대시보드 (준비 중)")
+                client.table.assert_called_once_with("profiles")
+                client.table.return_value.select.assert_called_once_with("role")
+                client.table.return_value.select.return_value.eq.assert_called_once_with("id", "user-1")
+
+    def test_admin_route_reports_profile_lookup_failure(self):
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = "user-1"
+            browser_session["auth_session_id"] = "test-session"
+        client = Mock()
+        client.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.side_effect = (
+            httpx.ConnectError("unavailable")
+        )
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("app.user_supabase_client", return_value=client), \
+             self.assertLogs(self.app.logger, level="ERROR"):
+            response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 503)
 
     def test_mypage_shows_profile_and_three_tabs(self):
         self.post("/auth/login", email="test@example.com", password="secret123")

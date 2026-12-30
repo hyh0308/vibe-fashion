@@ -1,15 +1,38 @@
 import os
 import secrets
 import tempfile
+from functools import wraps
 from pathlib import Path
 
+import httpx
 from dotenv import load_dotenv
-from flask import Flask, g
+from flask import Flask, abort, current_app, g, redirect, session, url_for
+from postgrest.exceptions import APIError
 from werkzeug.serving import WSGIRequestHandler
 
-from routes.auth import auth
+from routes.auth import auth, login_required, user_supabase_client
 from routes.session import SQLiteSessionInterface
 from routes.shop import shop, initialize_database
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user_id = session.get("user_id")
+        if not user_id:
+            return redirect(url_for("auth.login"))
+        try:
+            profiles = user_supabase_client().table("profiles").select("role").eq(
+                "id", user_id
+            ).limit(1).execute().data
+        except (APIError, httpx.HTTPError):
+            current_app.logger.error("관리자 권한을 확인하지 못했습니다.")
+            abort(503, description="관리자 권한을 확인하지 못했습니다.")
+        if not profiles or profiles[0].get("role") != "admin":
+            abort(403)
+        return view(*args, **kwargs)
+
+    return wrapped
 
 
 class RedactingRequestHandler(WSGIRequestHandler):
@@ -79,6 +102,13 @@ def create_app(test_config=None):
 
     app.register_blueprint(shop)
     app.register_blueprint(auth)
+
+    @app.get("/admin")
+    @login_required
+    @admin_required
+    def admin_dashboard():
+        return "관리자 대시보드 (준비 중)"
+
     return app
 
 
