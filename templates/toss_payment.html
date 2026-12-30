@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}토스페이먼츠 테스트 결제 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container py-5">
+  <div class="card mx-auto" style="max-width: 34rem">
+    <div class="card-body p-4">
+      <p class="eyebrow mb-2">TEST PAYMENT</p>
+      <h1 class="h3 mb-3">결제수단을 선택해 주세요</h1>
+      <p class="text-secondary">카카오페이 등 이용 가능한 결제수단을 선택할 수 있습니다. 테스트 결제는 실제 청구되지 않습니다.</p>
+      <p class="d-flex justify-content-between gap-3">
+        <span>{{ order_name }}</span><strong>{{ format_price(amount) }}원</strong>
+      </p>
+      <div id="payment-method"></div>
+      <div id="payment-agreement" class="mt-3"></div>
+      <p id="payment-error" class="alert alert-danger d-none" role="alert"></p>
+      <button
+        id="toss-payment-button"
+        class="btn btn-dark w-100"
+        type="button"
+        disabled
+        data-client-key="{{ client_key }}"
+        data-customer-key="{{ customer_key }}"
+        data-order-id="{{ order_id }}"
+        data-order-name="{{ order_name }}"
+        data-amount="{{ amount }}"
+        data-success-url="{{ success_url }}"
+        data-fail-url="{{ fail_url }}"
+      >결제하기</button>
+      <a class="btn btn-outline-dark w-100 mt-2" href="{{ url_for('shop.order_complete', reference=order_id) }}">주문 상태 확인</a>
+    </div>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+  <script src="https://js.tosspayments.com/v2/standard"></script>
+  <script src="{{ url_for('static', filename='js/toss_payment.js') }}"></script>
+{% endblock %}

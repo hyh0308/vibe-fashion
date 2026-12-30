@@ -1,11 +1,17 @@
 import copy
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 from flask import Flask
 
-from routes.payment import PaymentProblem, process_test_payment
+from routes.payment import (
+    PaymentProblem,
+    TossPaymentProblem,
+    cancel_toss_payment,
+    confirm_toss_payment,
+    process_test_payment,
+)
 
 
 class FakeQuery:
@@ -129,6 +135,35 @@ class TestPayment(unittest.TestCase):
 
     def pay(self, user_id="user-1"):
         process_test_payment(self.client, self.factory, "order-1", user_id, "문 앞")
+
+    def test_toss_confirmation_uses_server_credentials_and_checks_api_result(self):
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "paymentKey": "payment-1", "orderId": "order-1",
+            "totalAmount": 4500, "status": "DONE",
+        }
+        with patch("routes.payment.httpx.post", return_value=response) as post:
+            result = confirm_toss_payment("test_secret", "payment-1", "order-1", 4500)
+        self.assertEqual(result["status"], "DONE")
+        self.assertEqual(
+            post.call_args.kwargs["json"],
+            {"paymentKey": "payment-1", "orderId": "order-1", "amount": 4500},
+        )
+        self.assertTrue(post.call_args.kwargs["headers"]["Authorization"].startswith("Basic "))
+
+    def test_toss_confirmation_marks_transport_failure_as_uncertain(self):
+        with patch("routes.payment.httpx.post", side_effect=httpx.ConnectError("private")):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                with self.assertRaises(TossPaymentProblem) as failure:
+                    confirm_toss_payment("test_secret", "payment-1", "order-1", 4500)
+        self.assertTrue(failure.exception.uncertain)
+        self.assertNotIn("private", failure.exception.message)
+
+    def test_toss_cancellation_reports_non_success(self):
+        with patch("routes.payment.httpx.post", return_value=MagicMock(status_code=400)):
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                with self.assertRaises(PaymentProblem):
+                    cancel_toss_payment("test_secret", "payment-1", "order error")
 
     def test_success_updates_in_order_and_leaves_other_cart(self):
         self.pay()

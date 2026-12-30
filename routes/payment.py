@@ -1,8 +1,10 @@
 from collections.abc import Mapping
+import base64
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import re
 from uuid import uuid4
+from urllib.parse import quote
 
 import httpx
 from flask import current_app
@@ -14,6 +16,70 @@ class PaymentProblem(Exception):
         super().__init__(message)
         self.message = message
         self.status = status
+
+
+class TossPaymentProblem(PaymentProblem):
+    def __init__(self, message, status=502, uncertain=False):
+        super().__init__(message, status)
+        self.uncertain = uncertain
+
+
+def _toss_headers(secret_key):
+    token = base64.b64encode(f"{secret_key}:".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {token}", "Content-Type": "application/json"}
+
+
+def confirm_toss_payment(secret_key, payment_key, order_id, amount):
+    headers = _toss_headers(secret_key)
+    payload = {"paymentKey": payment_key, "orderId": order_id, "amount": amount}
+    try:
+        response = httpx.post(
+            "https://api.tosspayments.com/v1/payments/confirm",
+            headers=headers, json=payload, timeout=10,
+        )
+    except httpx.HTTPError:
+        current_app.logger.error("토스페이먼츠 승인 결과를 확인하지 못했습니다.")
+        raise TossPaymentProblem("결제 승인 결과를 확인하지 못했습니다. 다시 결제하지 말고 주문 상태를 확인해 주세요.", 503, True)
+
+    if response.status_code >= 500:
+        try:
+            response = httpx.get(
+                f"https://api.tosspayments.com/v1/payments/{quote(payment_key, safe='')}",
+                headers=headers, timeout=10,
+            )
+        except httpx.HTTPError:
+            current_app.logger.error("토스페이먼츠 승인 결과를 확인하지 못했습니다.")
+            raise TossPaymentProblem("결제 승인 결과를 확인하지 못했습니다. 다시 결제하지 말고 주문 상태를 확인해 주세요.", 503, True)
+
+    if response.status_code != 200:
+        if response.status_code >= 500:
+            current_app.logger.error("토스페이먼츠 승인 결과를 확인하지 못했습니다.")
+            raise TossPaymentProblem("결제 승인 결과를 확인하지 못했습니다. 다시 결제하지 말고 주문 상태를 확인해 주세요.", 503, True)
+        current_app.logger.warning("토스페이먼츠 결제 승인이 거절되었습니다.")
+        raise TossPaymentProblem("결제를 승인하지 못했습니다. 결제 정보를 확인한 뒤 다시 시도해 주세요.", 409)
+    try:
+        result = response.json()
+    except ValueError:
+        current_app.logger.error("토스페이먼츠 승인 응답을 확인하지 못했습니다.")
+        raise TossPaymentProblem("결제 승인 결과를 확인하지 못했습니다. 다시 결제하지 말고 주문 상태를 확인해 주세요.", 503, True)
+    if not isinstance(result, Mapping):
+        current_app.logger.error("토스페이먼츠 승인 응답이 유효하지 않습니다.")
+        raise TossPaymentProblem("결제 승인 결과를 확인하지 못했습니다. 다시 결제하지 말고 주문 상태를 확인해 주세요.", 503, True)
+    return result
+
+
+def cancel_toss_payment(secret_key, payment_key, reason):
+    try:
+        response = httpx.post(
+            f"https://api.tosspayments.com/v1/payments/{quote(payment_key, safe='')}/cancel",
+            headers=_toss_headers(secret_key), json={"cancelReason": reason}, timeout=10,
+        )
+    except httpx.HTTPError:
+        current_app.logger.error("토스페이먼츠 결제 취소 결과를 확인하지 못했습니다.")
+        raise PaymentProblem("결제 취소 결과를 확인하지 못했습니다.", 503)
+    if response.status_code != 200:
+        current_app.logger.error("토스페이먼츠 결제를 취소하지 못했습니다.")
+        raise PaymentProblem("결제 취소 결과를 확인하지 못했습니다.", 503)
 
 
 def _price(value):
@@ -120,7 +186,9 @@ def _verify_prices(client, items):
             raise PaymentProblem("상품 가격이 변경되었습니다.")
 
 
-def process_test_payment(user_client, service_factory, order_id, user_id, memo, unpaid_order=False):
+def process_test_payment(
+    user_client, service_factory, order_id, user_id, memo, unpaid_order=False, toss_payment_key=None
+):
     try:
         before = _snapshot(user_client, order_id, user_id, None)
     except (APIError, httpx.HTTPError, KeyError, TypeError, IndexError):
@@ -130,7 +198,10 @@ def process_test_payment(user_client, service_factory, order_id, user_id, memo, 
     service = service_factory()
     attempt = str(uuid4())
     try:
-        claimed = service.table("orders").update({"payment_attempt_id": attempt}).eq(
+        claim = {"payment_attempt_id": attempt}
+        if toss_payment_key:
+            claim["toss_payment_key"] = toss_payment_key
+        claimed = service.table("orders").update(claim).eq(
             "id", order_id
         ).eq("profile_id", user_id).eq("status", "pending").is_(
             "payment_attempt_id", "null"

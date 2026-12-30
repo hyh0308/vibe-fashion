@@ -10,7 +10,7 @@ from postgrest.exceptions import APIError
 
 from app import create_app
 from routes.payment import PaymentProblem
-from routes.shop import get_cart_items
+from routes.shop import get_cart_items, toss_order_details
 
 
 class StoreTestCase(unittest.TestCase):
@@ -27,6 +27,8 @@ class StoreTestCase(unittest.TestCase):
                 "CHECKOUT_TEST_SUPABASE_URL": "https://example.supabase.co",
                 "CHECKOUT_PRODUCTION_SUPABASE_URL": "https://production.supabase.co",
                 "CHECKOUT_TEST_SECRET_KEY": "test-only-key",
+                "TOSS_CLIENT_KEY": "test_ck_client",
+                "TOSS_SECRET_KEY": "test_sk_secret",
                 "AUTH_SESSION_DIR": str(Path(self.temp_dir.name) / "sessions"),
             }
         )
@@ -740,7 +742,7 @@ class StoreTestCase(unittest.TestCase):
                     f"/cart/add/{product_id}", data={**data, "quantity": value}
                 ).status_code, 400)
 
-    def test_checkout_creates_pending_order_then_runs_test_payment(self):
+    def test_checkout_creates_pending_order_then_renders_toss_test_payment(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
             store_session["user_id"] = "user-1"
@@ -752,20 +754,98 @@ class StoreTestCase(unittest.TestCase):
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items), \
+             patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
              patch("routes.shop.process_test_payment") as payment:
             response = self.client.post("/checkout", data={
                 "csrf_token": token, "name": "홍길동",
                 "phone": "010-1234-5678", "address": "서울시 마포구", "memo": "문 앞에 놓아 주세요",
             })
-        self.assertEqual(response.location, f"/order/complete/{order_id}")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("결제수단을 선택해 주세요".encode(), response.data)
+        self.assertIn('id="payment-method"'.encode(), response.data)
+        self.assertIn('id="payment-agreement"'.encode(), response.data)
+        self.assertIn(">결제하기</button>".encode(), response.data)
+        self.assertIn(b"test_ck_client", response.data)
+        self.assertNotIn(b"test_sk_secret", response.data)
         user_client.rpc.assert_called_once_with("create_pending_order", {
             "recipient": "홍길동", "phone": "010-1234-5678",
             "address": "서울시 마포구",
         })
-        self.assertEqual(payment.call_args.args[0], user_client)
-        self.assertEqual(payment.call_args.args[2:], (order_id, "user-1", "문 앞에 놓아 주세요"))
+        payment.assert_not_called()
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
+
+    def test_toss_success_callback_confirms_then_finalizes_owned_order(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [{
+            "id": order_id, "order_number": "order-123", "status": "pending",
+            "payment_attempt_id": None, "toss_payment_key": None,
+        }]
+        payment = {
+            "paymentKey": "payment-1", "orderId": "order-123",
+            "totalAmount": 32000, "status": "DONE",
+        }
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
+             patch("routes.shop.confirm_toss_payment", return_value=payment) as confirm, \
+             patch("routes.shop.process_test_payment") as finalize:
+            response = self.client.get(
+                "/payment/success?paymentKey=payment-1&orderId=order-123&amount=32000"
+            )
+        self.assertEqual(response.location, f"/order/complete/{order_id}")
+        confirm.assert_called_once_with("test_sk_secret", "payment-1", "order-123", 32000)
+        self.assertEqual(finalize.call_args.args[2:5], (order_id, "user-1", ""))
+        self.assertEqual(finalize.call_args.kwargs["toss_payment_key"], "payment-1")
+
+    def test_toss_callback_rejects_tampered_amount_before_gateway_confirmation(self):
+        order_id = "11111111-1111-4111-8111-111111111111"
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        user_client = MagicMock()
+        user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [{
+            "id": order_id, "order_number": "order-123", "status": "pending",
+            "payment_attempt_id": None, "toss_payment_key": None,
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
+             patch("routes.shop.confirm_toss_payment") as confirm:
+            response = self.client.get(
+                "/payment/success?paymentKey=payment-1&orderId=order-123&amount=1"
+            )
+        self.assertEqual(response.location, "/payment/retry/order-123")
+        confirm.assert_not_called()
+
+    def test_toss_order_amount_uses_order_snapshot_and_shipping_threshold(self):
+        order_query = MagicMock()
+        item_query = MagicMock()
+        order_query.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value.data = [{
+            "id": "order-1", "order_number": "number-1", "status": "pending",
+            "payment_attempt_id": None,
+        }]
+        item_query.select.return_value.eq.return_value.order.return_value.execute.return_value.data = [
+            {"product_name": "티셔츠", "quantity": 1, "price": "49000"},
+            {"product_name": "가방", "quantity": 1, "price": "0"},
+        ]
+        client = MagicMock()
+        client.table.side_effect = lambda name: {
+            "orders": order_query, "order_items": item_query,
+        }[name]
+        self.assertEqual(
+            toss_order_details(client, "order-1", "number-1", "user-1"),
+            ("티셔츠 외 1개", 52000),
+        )
+        item_query.select.return_value.eq.return_value.order.return_value.execute.return_value.data[0]["price"] = "50000"
+        self.assertEqual(
+            toss_order_details(client, "order-1", "number-1", "user-1"),
+            ("티셔츠 외 1개", 50000),
+        )
 
     def test_checkout_form_and_validation(self):
         token = self.csrf_token()
@@ -837,6 +917,16 @@ class StoreTestCase(unittest.TestCase):
             }).status_code, 403)
             user_client.rpc.assert_not_called()
 
+    def test_toss_test_checkout_rejects_live_keys(self):
+        from routes.shop import test_payment_ready
+
+        with self.app.app_context():
+            self.app.config.update(
+                TOSS_CLIENT_KEY="live_ck_client",
+                TOSS_SECRET_KEY="live_sk_secret",
+            )
+            self.assertFalse(test_payment_ready())
+
     def test_unpaid_checkout_requires_explicit_flag_matching_url_and_secret(self):
         from routes.shop import unpaid_checkout_ready
 
@@ -878,20 +968,19 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.get_cart_items", return_value=items):
             page = self.client.get("/order/checkout").get_data(as_text=True)
             for message in ("운영 주문 DB 주소가 설정되지 않았습니다.",
-                            "미결제 주문 기능이 활성화되지 않았습니다.",
-                            "운영 주문 서버 키가 설정되지 않았습니다."):
+                            "앱의 DB 주소가 테스트 주문 DB와 다릅니다."):
                 self.assertIn(message, page)
             self.app.config.update(
                 CHECKOUT_PRODUCTION_SUPABASE_URL=" https://production.supabase.co/ ",
                 CHECKOUT_UNPAID_SECRET_KEY="secret-not-for-page",
             )
             page = self.client.get("/order/checkout").get_data(as_text=True)
-            self.assertIn("미결제 주문 기능이 활성화되지 않았습니다.", page)
+            self.assertIn("앱의 DB 주소가 테스트 주문 DB와 다릅니다.", page)
             self.assertNotIn("운영 주문 DB 주소가 설정되지 않았습니다.", page)
             self.assertNotIn("운영 주문 서버 키가 설정되지 않았습니다.", page)
             self.assertNotIn("secret-not-for-page", page)
 
-    def test_checkout_identifies_production_payment_as_simulated(self):
+    def test_checkout_never_marks_unpaid_production_order_as_paid(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
             store_session["user_id"] = "user-1"
@@ -903,8 +992,6 @@ class StoreTestCase(unittest.TestCase):
         )
         user_client = MagicMock()
         user_client.table.return_value.select.return_value.execute.return_value.data = []
-        order_id = "11111111-1111-4111-8111-111111111111"
-        user_client.rpc.return_value.execute.return_value.data = [{"order_id": order_id, "order_number": "order-123"}]
         items = [{"name": "티셔츠", "color": "블랙", "size": "M", "price": 20000,
                   "quantity": 1, "subtotal": 20000, "stock": 3}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
@@ -912,15 +999,15 @@ class StoreTestCase(unittest.TestCase):
              patch("routes.shop.get_cart_items", return_value=items), \
              patch("routes.shop.process_test_payment") as payment:
             page = self.client.get("/order/checkout").get_data(as_text=True)
-            self.assertIn("주문 접수하기", page)
-            self.assertIn("모의 결제", page)
-            self.assertIn("실제 결제는 이루어지지 않으며", page)
+            self.assertIn('id="checkout-submit" class="btn btn-dark w-100" type="submit" disabled', page)
+            self.assertIn("앱의 DB 주소가 테스트 주문 DB와 다릅니다.", page)
             response = self.client.post("/order/checkout", data={
                 "csrf_token": token, "name": "홍길동",
                 "phone": "010-1234-5678", "address": "서울시 마포구",
             })
-        self.assertEqual(response.location, f"/order/complete/{order_id}")
-        self.assertTrue(payment.call_args.kwargs["unpaid_order"])
+        self.assertEqual(response.status_code, 403)
+        payment.assert_not_called()
+        user_client.rpc.assert_not_called()
 
     def test_uncertain_checkout_does_not_send_user_to_placeholder_orders(self):
         token = self.csrf_token()
@@ -943,7 +1030,7 @@ class StoreTestCase(unittest.TestCase):
             cart = self.client.get(response.location)
         self.assertIn("중복 생성 방지".encode(), cart.data)
 
-    def test_failed_payment_redirects_to_cart_not_completion(self):
+    def test_existing_pending_order_payment_uses_toss_ui_not_simulated_payment(self):
         token = self.csrf_token()
         with self.client.session_transaction() as store_session:
             store_session["user_id"] = "user-1"
@@ -951,18 +1038,26 @@ class StoreTestCase(unittest.TestCase):
         user_client = MagicMock()
         order_id = "11111111-1111-4111-8111-111111111111"
         user_client.rpc.return_value.execute.return_value.data = [{"order_id": order_id, "order_number": "order-123"}]
+        user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [{
+            "id": order_id, "order_number": "order-123", "status": "pending",
+            "payment_attempt_id": None,
+        }]
         items = [{"name": "티셔츠", "quantity": 1, "subtotal": 29000, "stock": 2}]
         with patch("routes.auth.user_supabase_client", return_value=user_client), \
              patch("routes.shop.user_supabase_client", return_value=user_client), \
              patch("routes.shop.get_cart_items", return_value=items), \
-             patch("routes.shop.process_test_payment", side_effect=PaymentProblem("관리자에게 문의해 주세요.", 503)):
+             patch("routes.shop.toss_order_details", return_value=("티셔츠", 32000)), \
+             patch("routes.shop.process_test_payment") as simulated_payment:
             response = self.client.post("/order/checkout", data={
                 "csrf_token": token, "name": "홍길동",
                 "phone": "010-1234-5678", "address": "서울시 마포구",
             })
-            self.assertEqual(response.location, "/cart")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("id=\"payment-method\"".encode(), response.data)
             response = self.client.post(f"/order/{order_id}/pay", data={"csrf_token": token})
-            self.assertEqual(response.location, "/cart")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("id=\"payment-method\"".encode(), response.data)
+            simulated_payment.assert_not_called()
 
     def test_unavailable_cart_item_can_be_removed_but_not_ordered(self):
         token = self.csrf_token()

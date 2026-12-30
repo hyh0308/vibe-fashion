@@ -124,18 +124,22 @@ class AuthTestCase(unittest.TestCase):
         with self.client.session_transaction() as browser_session:
             self.assertNotIn("user_id", browser_session)
 
-    def test_development_access_log_omits_auth_callback_query(self):
-        for path in ("/auth/confirm", "/auth/reset-password", "/auth/callback"):
+    def test_development_access_log_omits_auth_and_payment_queries(self):
+        for path in (
+            "/auth/confirm", "/auth/reset-password", "/auth/callback",
+            "/payment/success", "/payment/fail",
+        ):
             with self.subTest(path=path):
                 handler = object.__new__(RedactingRequestHandler)
-                handler.path = f"{path}?code=fake-code"
+                query = "paymentKey=fake-payment-key" if path.startswith("/payment/") else "code=fake-code"
+                handler.path = f"{path}?{query}"
                 handler.command = "GET"
                 handler.request_version = "HTTP/1.1"
                 handler.log = Mock()
                 handler.log_request(302)
-                self.assertNotIn("fake-code", str(handler.log.call_args))
+                self.assertNotIn(query.split("=", 1)[1], str(handler.log.call_args))
                 self.assertIn(path, str(handler.log.call_args))
-                self.assertEqual(handler.path, f"{path}?code=fake-code")
+                self.assertEqual(handler.path, f"{path}?{query}")
 
     def test_signup_exchange_failure_clears_verifier_and_does_not_log_secrets(self):
         self.signup()
