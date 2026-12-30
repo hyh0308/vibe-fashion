@@ -5,7 +5,9 @@ import re
 import secrets
 import sqlite3
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
@@ -48,6 +50,12 @@ REFUND_STATUS_BADGES = {
     "rejected": ("반려됨", "text-bg-secondary"),
 }
 REFUND_CATEGORIES = ("단순변심", "상품불량", "배송오류", "사이즈불일치", "기타")
+DEMO_ORDER_TRANSITIONS = {
+    "unpaid": ("paid", "모의 결제 완료"),
+    "paid": ("preparing", "상품 준비중"),
+    "preparing": ("shipped", "배송중"),
+    "shipped": ("delivered", "배송완료"),
+}
 
 
 class FileSessionStore:
@@ -654,6 +662,8 @@ def mypage():
     pending_refunds = {refund["order_id"]: refund for refund in (refunds or [])
                        if refund.get("status") == "requested" and refund.get("order_id")}
     refund_previews = {}
+    from routes.shop import test_payment_ready
+    demo_orders_enabled = test_payment_ready()
     if not orders_error and not refunds_error:
         for order in orders:
             if order["status"] == "delivered" and order["id"] not in pending_refunds:
@@ -664,6 +674,7 @@ def mypage():
         refunds=refunds, refund_status_badges=REFUND_STATUS_BADGES, refunds_error=refunds_error,
         refund_categories=REFUND_CATEGORIES,
         pending_refunds=pending_refunds, refund_previews=refund_previews,
+        demo_orders_enabled=demo_orders_enabled, demo_order_transitions=DEMO_ORDER_TRANSITIONS,
     )
     return response, 503 if orders_error or refunds_error else 200
 
@@ -803,6 +814,58 @@ def request_refund(order_id):
     else:
         current_app.logger.error("환불 신청 응답을 확인하지 못했습니다.")
         flash("처리 결과를 확인하지 못했습니다. 신청 내역 확인 후 기존 신청을 다시 처리해 주세요.", "error")
+    return redirect(url_for("auth.mypage", tab="orders"))
+
+
+@auth.post("/mypage/orders/<uuid:order_id>/advance-demo")
+@login_required
+def advance_demo_order(order_id):
+    from routes.shop import checkout_service_client, test_payment_ready
+
+    if not test_payment_ready():
+        abort(404)
+
+    order_id = str(order_id)
+    user_id = session["user_id"]
+    try:
+        client = user_supabase_client()
+        orders = client.table("orders").select("id,status").eq("id", order_id).eq(
+            "profile_id", user_id
+        ).limit(1).execute().data
+        if not orders:
+            flash("테스트 주문을 찾을 수 없습니다.", "error")
+            return redirect(url_for("auth.mypage", tab="orders"))
+        if (not isinstance(orders, list) or len(orders) != 1
+                or not isinstance(orders[0], Mapping) or orders[0].get("id") != order_id
+                or not isinstance(orders[0].get("status"), str)):
+            current_app.logger.error("테스트 주문 조회 결과를 확인하지 못했습니다.")
+            flash("테스트 주문 조회 결과를 확인하지 못했습니다.", "error")
+            return redirect(url_for("auth.mypage", tab="orders"))
+
+        current_status = orders[0]["status"]
+        transition = DEMO_ORDER_TRANSITIONS.get(current_status)
+        if not transition:
+            flash("이 주문은 더 진행할 테스트 단계가 없습니다.", "error")
+            return redirect(url_for("auth.mypage", tab="orders"))
+
+        next_status, label = transition
+        values = {"status": next_status}
+        if current_status == "unpaid":
+            values["paid_at"] = datetime.now(timezone.utc).isoformat()
+        changed = checkout_service_client().table("orders").update(values).eq(
+            "id", order_id
+        ).eq("profile_id", user_id).eq("status", current_status).execute().data
+    except (APIError, httpx.HTTPError):
+        current_app.logger.error("테스트 주문 상태를 변경하지 못했습니다.")
+        flash("테스트 주문 상태를 변경하지 못했습니다. 다시 확인해 주세요.", "error")
+        return redirect(url_for("auth.mypage", tab="orders"))
+
+    if (not isinstance(changed, list) or len(changed) != 1
+            or not isinstance(changed[0], Mapping)
+            or changed[0].get("id") != order_id or changed[0].get("status") != next_status):
+        flash("주문 상태가 변경되었거나 처리 결과를 확인할 수 없습니다. 새로고침해 주세요.", "error")
+    else:
+        flash(f"테스트 주문을 '{label}' 상태로 변경했습니다. 실제 결제나 배송은 이루어지지 않습니다.", "success")
     return redirect(url_for("auth.mypage", tab="orders"))
 
 

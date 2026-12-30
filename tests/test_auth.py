@@ -784,6 +784,55 @@ class AuthTestCase(unittest.TestCase):
             self.assertIn("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다".encode(), self.client.get(response.location).data)
             refunds.insert.assert_called_once()
 
+    def test_demo_order_controls_are_visible_only_for_test_orders(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        order_id = "11111111-1111-4111-8111-111111111111"
+        order = {"id": order_id, "order_number": "ORDER-1", "status": "paid",
+                 "created_at": "2026-12-29", "total_amount": 3000, "items": []}
+        with patch("routes.auth.get_orders", return_value=[order]), \
+             patch("routes.shop.test_payment_ready", return_value=True):
+            page = self.client.get("/mypage?tab=orders").get_data(as_text=True)
+        self.assertIn("테스트 진행: 상품 준비중", page)
+
+        with patch("routes.auth.get_orders", return_value=[order]), \
+             patch("routes.shop.test_payment_ready", return_value=False):
+            page = self.client.get("/mypage?tab=orders").get_data(as_text=True)
+        self.assertNotIn("테스트 진행:", page)
+
+    def test_demo_order_transitions_are_sequential_and_test_database_only(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        order_id = "11111111-1111-4111-8111-111111111111"
+        path = f"/mypage/orders/{order_id}/advance-demo"
+        user_client, service_client = Mock(), Mock()
+        order_query = user_client.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute
+        order_query.return_value.data = [{"id": order_id, "status": "unpaid"}]
+        update_result = service_client.table.return_value.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute
+
+        with patch("routes.shop.test_payment_ready", return_value=True), \
+             patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.checkout_service_client", return_value=service_client):
+            for current, expected in (
+                ("unpaid", "paid"),
+                ("paid", "preparing"),
+                ("preparing", "shipped"),
+                ("shipped", "delivered"),
+            ):
+                order_query.return_value.data = [{"id": order_id, "status": current}]
+                update_result.return_value.data = [{"id": order_id, "status": expected}]
+                response = self.post(path)
+                self.assertEqual(response.status_code, 302)
+                self.assertIn(expected, str(service_client.table.return_value.update.call_args))
+
+            order_query.return_value.data = [{"id": order_id, "status": "delivered"}]
+            service_client.table.return_value.update.reset_mock()
+            response = self.post(path)
+            self.assertEqual(response.status_code, 302)
+            service_client.table.return_value.update.assert_not_called()
+
+            with patch("routes.shop.test_payment_ready", return_value=False):
+                response = self.post(path)
+        self.assertEqual(response.status_code, 404)
+
     def test_mypage_reports_missing_profile_and_backend_failure(self):
         self.post("/auth/login", email="test@example.com", password="secret123")
         with patch("routes.auth.get_profile", return_value=None):
