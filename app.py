@@ -50,6 +50,26 @@ def admin_dashboard_data():
     return data
 
 
+def admin_products_data():
+    products = user_supabase_client().rpc("admin_products").execute().data
+    if not isinstance(products, list):
+        raise ValueError("Invalid admin products response")
+    for product in products:
+        if (
+            not isinstance(product["name"], str)
+            or (product["category"] is not None and not isinstance(product["category"], str))
+            or not isinstance(product["is_active"], bool)
+            or not isinstance(product["stock"], int)
+            or isinstance(product["stock"], bool)
+            or product["stock"] < 0
+        ):
+            raise ValueError("Invalid admin product")
+        product["price"] = Decimal(product["price"])
+        if not product["price"].is_finite() or product["price"] < 0:
+            raise ValueError("Invalid admin product price")
+    return products
+
+
 class RedactingRequestHandler(WSGIRequestHandler):
     def log_request(self, code="-", size="-"):
         path = getattr(self, "path", "")
@@ -130,6 +150,19 @@ def create_app(test_config=None):
         response = make_response(render_template(
             "admin/dashboard.html", dashboard=data, status_badges=ORDER_STATUS_BADGES
         ))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/admin/products")
+    @login_required
+    @admin_required
+    def admin_products():
+        try:
+            products = admin_products_data()
+        except (APIError, httpx.HTTPError, InvalidOperation, KeyError, TypeError, ValueError):
+            current_app.logger.error("관리자 상품 목록을 조회하지 못했습니다.")
+            abort(503, description="상품 목록을 불러오지 못했습니다.")
+        response = make_response(render_template("admin/products.html", products=products))
         response.headers["Cache-Control"] = "no-store"
         return response
 

@@ -513,7 +513,7 @@ class AuthTestCase(unittest.TestCase):
                     for text in ("관리자 대시보드", "오늘 신규 주문 수", "오늘 매출", "처리 대기 환불",
                                  "전체 회원 수", "42,000원", "ORDER-123", "customer@example.com",
                                  "12,000원", "결제완료", "2026-12-30 12:30",
-                                 "상품관리", "주문관리", "환불관리"):
+                                 "상품관리", "주문관리", "환불관리", 'href="/admin/products"'):
                         self.assertIn(text, html)
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     client.rpc.assert_called_once_with("admin_dashboard")
@@ -547,6 +547,56 @@ class AuthTestCase(unittest.TestCase):
             client.rpc.return_value.execute.side_effect = httpx.ConnectError("unavailable")
             with self.assertLogs(self.app.logger, level="ERROR"):
                 self.assertEqual(self.client.get("/admin").status_code, 503)
+
+    def test_admin_products_requires_login_and_admin(self):
+        response = self.client.get("/admin/products")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(urlsplit(response.location).path, "/auth/login")
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = "user-1"
+            browser_session["auth_session_id"] = "test-session"
+        client = Mock()
+        client.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"role": "user"}
+        ]
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("app.user_supabase_client", return_value=client):
+            self.assertEqual(self.client.get("/admin/products").status_code, 403)
+        client.rpc.assert_not_called()
+
+    def test_admin_products_displays_active_inactive_and_empty_options(self):
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = "user-1"
+            browser_session["auth_session_id"] = "test-session"
+        client = Mock()
+        client.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
+            {"role": "admin"}
+        ]
+        result = client.rpc.return_value.execute.return_value
+        result.data = [
+            {"name": "셔츠", "category": "상의", "price": "12000", "stock": 7, "is_active": True},
+            {"name": "<비활성>", "category": None, "price": "25000", "stock": 0, "is_active": False},
+        ]
+        with patch("routes.auth.user_supabase_client", return_value=client), \
+             patch("app.user_supabase_client", return_value=client):
+            response = self.client.get("/admin/products")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            html = response.get_data(as_text=True)
+            for text in ("셔츠", "상의", "12,000원", "7개", "&lt;비활성&gt;", "미분류",
+                         "25,000원", "0개", "비활성", 'href="/admin"'):
+                self.assertIn(text, html)
+            self.assertNotIn("<비활성>", html)
+            self.assertNotIn('href="/admin/products/new"', html)
+            client.rpc.assert_called_once_with("admin_products")
+            result.data = []
+            self.assertIn("등록된 상품이 없습니다.", self.client.get("/admin/products").get_data(as_text=True))
+            result.data = [{"price": "10"}]
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                self.assertEqual(self.client.get("/admin/products").status_code, 503)
+            client.rpc.return_value.execute.side_effect = httpx.ConnectError("unavailable")
+            with self.assertLogs(self.app.logger, level="ERROR"):
+                self.assertEqual(self.client.get("/admin/products").status_code, 503)
 
     def test_admin_route_reports_profile_lookup_failure(self):
         with self.client.session_transaction() as browser_session:

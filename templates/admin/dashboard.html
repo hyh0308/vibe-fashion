@@ -1,22 +1,6 @@
-{% extends "base.html" %}
+{% extends "admin/base.html" %}
 {% block title %}관리자 대시보드 | VIBE-FASHION{% endblock %}
-{% block content %}
-<div class="container py-4 py-lg-5">
-  <div class="row g-4">
-    <aside class="col-lg-3">
-      <nav class="card" aria-label="관리자 메뉴">
-        <div class="card-body">
-          <h2 class="h5 mb-3">관리자 메뉴</h2>
-          <div class="nav nav-pills flex-column gap-1">
-            <a class="nav-link active" aria-current="page" href="{{ url_for('admin_dashboard') }}">대시보드</a>
-            <span class="nav-link text-secondary">상품관리 <small>(준비 중)</small></span>
-            <span class="nav-link text-secondary">주문관리 <small>(준비 중)</small></span>
-            <span class="nav-link text-secondary">환불관리 <small>(준비 중)</small></span>
-          </div>
-        </div>
-      </nav>
-    </aside>
-    <section class="col-lg-9">
+{% block admin_content %}
       <h1 class="h3 mb-1">관리자 대시보드</h1>
       <p class="text-secondary small mb-4">오늘 기준: 한국 시간 · 주문 생성일</p>
       <div class="row row-cols-1 row-cols-sm-2 row-cols-xl-4 g-3 mb-4">
@@ -59,7 +43,4 @@
           </div>
         </div>
       </div>
-    </section>
-  </div>
-</div>
 {% endblock %}

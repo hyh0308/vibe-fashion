@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="container py-4 py-lg-5">
+  <div class="row g-4">
+    <aside class="col-lg-3">
+      <nav class="card" aria-label="관리자 메뉴">
+        <div class="card-body">
+          <h2 class="h5 mb-3">관리자 메뉴</h2>
+          <div class="nav nav-pills flex-column gap-1">
+            <a class="nav-link{{ ' active' if request.endpoint == 'admin_dashboard' }}" {% if request.endpoint == 'admin_dashboard' %}aria-current="page"{% endif %} href="{{ url_for('admin_dashboard') }}">대시보드</a>
+            <a class="nav-link{{ ' active' if request.endpoint == 'admin_products' }}" {% if request.endpoint == 'admin_products' %}aria-current="page"{% endif %} href="{{ url_for('admin_products') }}">상품관리</a>
+            <span class="nav-link text-secondary">주문관리 <small>(준비 중)</small></span>
+            <span class="nav-link text-secondary">환불관리 <small>(준비 중)</small></span>
+          </div>
+        </div>
+      </nav>
+    </aside>
+    <section class="col-lg-9">
+      {% block admin_content %}{% endblock %}
+    </section>
+  </div>
+</div>
+{% endblock %}
