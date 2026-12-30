@@ -4,17 +4,17 @@
 {% block auth_content %}
 <ul class="nav nav-tabs" id="mypage-tabs" role="tablist">
   <li class="nav-item" role="presentation">
-    <button class="nav-link {{ 'active' if request.args.get('tab') != 'orders' }}" id="profile-tab" data-bs-toggle="tab" data-bs-target="#profile-panel" type="button" role="tab" aria-controls="profile-panel" aria-selected="{{ 'false' if request.args.get('tab') == 'orders' else 'true' }}">내 정보</button>
+    <button class="nav-link {{ 'active' if request.args.get('tab') not in ('orders', 'refunds') }}" id="profile-tab" data-bs-toggle="tab" data-bs-target="#profile-panel" type="button" role="tab" aria-controls="profile-panel" aria-selected="{{ 'false' if request.args.get('tab') in ('orders', 'refunds') else 'true' }}">내 정보</button>
   </li>
   <li class="nav-item" role="presentation">
     <button class="nav-link {{ 'active' if request.args.get('tab') == 'orders' }}" id="orders-tab" data-bs-toggle="tab" data-bs-target="#orders-panel" type="button" role="tab" aria-controls="orders-panel" aria-selected="{{ 'true' if request.args.get('tab') == 'orders' else 'false' }}">주문 내역</button>
   </li>
   <li class="nav-item" role="presentation">
-    <button class="nav-link" id="refunds-tab" data-bs-toggle="tab" data-bs-target="#refunds-panel" type="button" role="tab" aria-controls="refunds-panel" aria-selected="false">환불 내역</button>
+    <button class="nav-link {{ 'active' if request.args.get('tab') == 'refunds' }}" id="refunds-tab" data-bs-toggle="tab" data-bs-target="#refunds-panel" type="button" role="tab" aria-controls="refunds-panel" aria-selected="{{ 'true' if request.args.get('tab') == 'refunds' else 'false' }}">환불 내역</button>
   </li>
 </ul>
 <div class="tab-content pt-4">
-  <section class="tab-pane fade {{ 'show active' if request.args.get('tab') != 'orders' }}" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" tabindex="0">
+  <section class="tab-pane fade {{ 'show active' if request.args.get('tab') not in ('orders', 'refunds') }}" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" tabindex="0">
     {% if account_error %}
       <p class="text-danger" role="alert">회원 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
     {% elif not profile %}
@@ -156,7 +156,7 @@
       {% endfor %}
     {% endif %}
   </section>
-  <section class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
+  <section class="tab-pane fade {{ 'show active' if request.args.get('tab') == 'refunds' }}" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
     {% if refunds_error or refunds is not defined %}
       <p class="text-danger" role="alert">환불 내역을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.</p>
     {% elif not refunds %}

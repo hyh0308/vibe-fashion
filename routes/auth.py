@@ -811,6 +811,7 @@ def request_refund(order_id):
         return redirect(url_for("auth.mypage", tab="orders"))
     if result is True:
         flash("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다. 실제 결제 취소는 이루어지지 않았습니다.", "success")
+        return redirect(url_for("auth.mypage", tab="refunds"))
     elif result is False:
         flash("환불 신청을 처리할 수 없습니다. 주문 상태와 기존 신청을 확인해 주세요.", "error")
     else:

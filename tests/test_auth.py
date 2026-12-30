@@ -613,9 +613,12 @@ class AuthTestCase(unittest.TestCase):
              "amount": 1000, "status": "rejected"},
         ]
         with patch("routes.auth.get_refunds", return_value=refunds):
-            response = self.client.get("/mypage")
+            response = self.client.get("/mypage?tab=refunds")
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
+        self.assertIn('class="tab-pane fade show active" id="refunds-panel"', html)
+        self.assertIn('id="refunds-tab"', html)
+        self.assertIn('aria-controls="refunds-panel" aria-selected="true"', html)
         for text in ("2026-12-29T10:00:00Z", "ORDER-NEW", "43,000원", "ORDER-OLD", "0원"):
             self.assertIn(text, html)
         self.assertLess(html.index("ORDER-NEW"), html.index("ORDER-OLD"))
@@ -763,7 +766,7 @@ class AuthTestCase(unittest.TestCase):
              patch("routes.auth.has_email_identity", return_value=True):
             client.rpc.return_value.execute.return_value.data = True
             response = self.post(path, category="사이즈불일치", reason="  사이즈 문제  ")
-            self.assertEqual(response.location, "/mypage?tab=orders")
+            self.assertEqual(response.location, "/mypage?tab=refunds")
             refunds.insert.assert_called_once_with({
                 "profile_id": "user-1", "order_id": order_id,
                 "category": "사이즈불일치", "reason": "사이즈 문제",
