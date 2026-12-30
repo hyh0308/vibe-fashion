@@ -27,7 +27,9 @@
             <label class="form-label" for="memo">배송 메모 <span class="text-secondary">(선택)</span></label>
             <textarea class="form-control" id="memo" name="memo" rows="2" maxlength="500">{{ request.form.get('memo', '') }}</textarea>
           </div>
-          {% if unpaid_order %}
+          {% if demo_checkout %}
+            <p class="alert alert-warning">테스트 결제입니다. 실제 주문이나 청구가 발생하지 않으며 재고와 장바구니는 변경되지 않습니다.</p>
+          {% elif unpaid_order %}
             <p class="alert alert-warning">모의 결제로 주문이 완료 처리됩니다. 실제 결제는 이루어지지 않으며 상품 재고와 장바구니가 변경됩니다.</p>
           {% elif payment_enabled %}
             <p class="small text-secondary">테스트 전용 더미 결제이며 실제 결제는 이루어지지 않습니다.</p>

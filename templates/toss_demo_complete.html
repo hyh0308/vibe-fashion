@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}테스트 결제 완료 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container py-5">
+  <div class="card mx-auto" style="max-width: 34rem">
+    <div class="card-body p-4 text-center">
+      <h1 class="h3 mb-3">테스트 결제가 완료됐어요</h1>
+      <p>테스트 금액: {{ format_price(amount) }}원</p>
+      <p class="alert alert-warning">실제 청구나 주문은 발생하지 않았습니다. 재고와 장바구니도 변경되지 않았습니다.</p>
+      <a class="btn btn-dark" href="{{ url_for('shop.view_cart') }}">장바구니로 돌아가기</a>
+    </div>
+  </div>
+</section>
+{% endblock %}

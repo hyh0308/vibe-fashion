@@ -7,6 +7,7 @@
       <p class="eyebrow mb-2">TEST PAYMENT</p>
       <h1 class="h3 mb-3">결제수단을 선택해 주세요</h1>
       <p class="text-secondary">카카오페이 등 이용 가능한 결제수단을 선택할 수 있습니다. 테스트 결제는 실제 청구되지 않습니다.</p>
+      {% if demo_checkout %}<p class="alert alert-warning">결제를 완료해도 실제 주문이 생성되지 않으며 재고와 장바구니는 변경되지 않습니다.</p>{% endif %}
       <p class="d-flex justify-content-between gap-3">
         <span>{{ order_name }}</span><strong>{{ format_price(amount) }}원</strong>
       </p>
@@ -26,7 +27,11 @@
         data-success-url="{{ success_url }}"
         data-fail-url="{{ fail_url }}"
       >결제하기</button>
+      {% if demo_checkout %}
+      <a class="btn btn-outline-dark w-100 mt-2" href="{{ url_for('shop.view_cart') }}">장바구니로 돌아가기</a>
+      {% else %}
       <a class="btn btn-outline-dark w-100 mt-2" href="{{ url_for('shop.order_complete', reference=order_id) }}">주문 상태 확인</a>
+      {% endif %}
     </div>
   </div>
 </section>

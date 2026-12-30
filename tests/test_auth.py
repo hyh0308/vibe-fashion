@@ -127,7 +127,7 @@ class AuthTestCase(unittest.TestCase):
     def test_development_access_log_omits_auth_and_payment_queries(self):
         for path in (
             "/auth/confirm", "/auth/reset-password", "/auth/callback",
-            "/payment/success", "/payment/fail",
+            "/payment/success", "/payment/fail", "/payment/demo/success", "/payment/demo/fail",
         ):
             with self.subTest(path=path):
                 handler = object.__new__(RedactingRequestHandler)

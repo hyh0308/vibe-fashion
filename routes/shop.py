@@ -510,6 +510,19 @@ def test_payment_issues():
     return issues
 
 
+def demo_payment_ready():
+    test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].strip().rstrip("/")
+    production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].strip().rstrip("/")
+    current_url = current_app.config["SUPABASE_URL"].strip().rstrip("/")
+    return bool(
+        current_app.config["TOSS_DEMO_CHECKOUT_ENABLED"].strip().lower() == "true"
+        and test_url and production_url and test_url != production_url
+        and current_url == production_url
+        and current_app.config["TOSS_CLIENT_KEY"].strip().startswith("test_gck_")
+        and current_app.config["TOSS_SECRET_KEY"].strip().startswith("test_gsk_")
+    )
+
+
 def unpaid_checkout_issues():
     test_url = current_app.config["CHECKOUT_TEST_SUPABASE_URL"].strip().rstrip("/")
     production_url = current_app.config["CHECKOUT_PRODUCTION_SUPABASE_URL"].strip().rstrip("/")
@@ -636,6 +649,85 @@ def render_toss_checkout(client, order_id, order_number, user_id):
         success_url=f'{current_app.config["SITE_URL"]}{url_for("shop.toss_payment_success")}',
         fail_url=f'{current_app.config["SITE_URL"]}{url_for("shop.toss_payment_fail")}',
     )
+
+
+def render_demo_checkout(items, total):
+    try:
+        amount = Decimal(str(total))
+    except (InvalidOperation, ValueError):
+        raise PaymentProblem("테스트 결제 금액을 확인할 수 없습니다.")
+    if not amount.is_finite() or amount <= 0 or amount > 9007199254740991 or amount != amount.to_integral_value():
+        raise PaymentProblem("테스트 결제 금액을 확인할 수 없습니다.")
+    order_name = items[0]["name"].strip()
+    if len(items) > 1:
+        order_name = f"{order_name} 외 {sum(item['quantity'] for item in items[1:])}개"
+    order_number = str(uuid4())
+    session["toss_demo_order"] = {
+        "order_id": order_number,
+        "user_id": session["user_id"],
+        "amount": int(amount),
+        "status": "ready",
+    }
+    return render_template(
+        "toss_payment.html",
+        client_key=current_app.config["TOSS_CLIENT_KEY"].strip(),
+        customer_key=f"customer_{secrets.token_hex(16)}",
+        order_id=order_number,
+        order_name=order_name[:100],
+        amount=int(amount),
+        success_url=f'{current_app.config["SITE_URL"]}{url_for("shop.demo_payment_success")}',
+        fail_url=f'{current_app.config["SITE_URL"]}{url_for("shop.demo_payment_fail")}',
+        demo_checkout=True,
+    )
+
+
+@shop.get("/payment/demo/success")
+@login_required
+def demo_payment_success():
+    if not demo_payment_ready():
+        abort(403, description="테스트 결제 환경이 설정되지 않았습니다.")
+    order = session.get("toss_demo_order")
+    payment_key = request.args.get("paymentKey", "")
+    order_id = request.args.get("orderId", "")
+    amount = request.args.get("amount", "")
+    if (
+        not isinstance(order, dict) or order.get("user_id") != session["user_id"]
+        or not payment_key or len(payment_key) > 200
+        or order.get("order_id") != order_id
+        or not re.fullmatch(r"[0-9]+", amount)
+        or str(order.get("amount")) != amount
+    ):
+        abort(400, description="테스트 결제 정보를 확인할 수 없습니다.")
+    if order.get("status") == "paid" and order.get("payment_key") == payment_key:
+        return render_template("toss_demo_complete.html", amount=order["amount"])
+    if order.get("status") != "ready":
+        abort(409, description="테스트 결제 상태를 확인해 주세요.")
+    try:
+        payment = confirm_toss_payment(
+            current_app.config["TOSS_SECRET_KEY"].strip(), payment_key, order_id, order["amount"]
+        )
+    except TossPaymentProblem as error:
+        session["toss_demo_order"] = {**order, "status": "uncertain" if error.uncertain else "failed"}
+        flash(error.message, "error")
+        return redirect(url_for("shop.view_cart"))
+    if (
+        payment.get("paymentKey") != payment_key
+        or payment.get("orderId") != order_id
+        or payment.get("totalAmount") != order["amount"]
+        or payment.get("status") != "DONE"
+    ):
+        current_app.logger.error("테스트 결제 승인 결과가 일치하지 않습니다.")
+        session["toss_demo_order"] = {**order, "status": "uncertain"}
+        abort(502, description="테스트 결제 결과를 확인하지 못했습니다.")
+    session["toss_demo_order"] = {**order, "status": "paid", "payment_key": payment_key}
+    return render_template("toss_demo_complete.html", amount=order["amount"])
+
+
+@shop.get("/payment/demo/fail")
+@login_required
+def demo_payment_fail():
+    flash("테스트 결제가 완료되지 않았습니다. 실제 주문과 청구는 없습니다.", "error")
+    return redirect(url_for("shop.view_cart"))
 
 
 def checkout_service_client():
@@ -892,7 +984,8 @@ def checkout():
     subtotal = sum(item["subtotal"] for item in items)
     total = subtotal + (0 if subtotal >= FREE_SHIPPING_THRESHOLD else SHIPPING_FEE)
     unpaid_order = False
-    payment_enabled = test_payment_ready()
+    demo_checkout = demo_payment_ready()
+    payment_enabled = test_payment_ready() or demo_checkout
     if payment_enabled:
         configuration_issues = []
     else:
@@ -904,7 +997,7 @@ def checkout():
             return render_template(
                 "checkout.html", items=items, subtotal=subtotal, total=total,
                 payment_enabled=payment_enabled, unpaid_order=unpaid_order,
-                configuration_issues=configuration_issues,
+                configuration_issues=configuration_issues, demo_checkout=demo_checkout,
             ), 403
         name = request.form.get("name", "").strip()
         phone = request.form.get("phone", "").strip()
@@ -921,6 +1014,8 @@ def checkout():
             flash("배송 메모는 500자 이내로 입력해 주세요.", "error")
         else:
             try:
+                if demo_checkout:
+                    return render_demo_checkout(items, total)
                 client = user_supabase_client()
                 order_id, order_number = create_pending_order(client, name, phone, address)
                 return render_toss_checkout(
@@ -934,13 +1029,13 @@ def checkout():
         return render_template(
             "checkout.html", items=items, subtotal=subtotal, total=total,
             payment_enabled=payment_enabled, unpaid_order=unpaid_order,
-            configuration_issues=configuration_issues,
+            configuration_issues=configuration_issues, demo_checkout=demo_checkout,
         ), 400
 
     return render_template(
         "checkout.html", items=items, subtotal=subtotal, total=total,
         payment_enabled=payment_enabled, unpaid_order=unpaid_order,
-        configuration_issues=configuration_issues,
+        configuration_issues=configuration_issues, demo_checkout=demo_checkout,
     )
 
 

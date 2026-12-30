@@ -29,6 +29,7 @@ class StoreTestCase(unittest.TestCase):
                 "CHECKOUT_TEST_SECRET_KEY": "test-only-key",
                 "TOSS_CLIENT_KEY": "test_ck_client",
                 "TOSS_SECRET_KEY": "test_sk_secret",
+                "TOSS_DEMO_CHECKOUT_ENABLED": "false",
                 "AUTH_SESSION_DIR": str(Path(self.temp_dir.name) / "sessions"),
             }
         )
@@ -918,6 +919,106 @@ class StoreTestCase(unittest.TestCase):
                 "phone": "010-1234-5678", "address": "서울시 마포구",
             }).status_code, 403)
             user_client.rpc.assert_not_called()
+
+    def test_demo_checkout_requires_enabled_flag_and_widget_test_keys(self):
+        from routes.shop import demo_payment_ready
+
+        with self.app.app_context():
+            self.app.config.update(
+                SUPABASE_URL="https://production.supabase.co",
+                TOSS_CLIENT_KEY="test_gck_client",
+                TOSS_SECRET_KEY="test_gsk_secret",
+            )
+            self.assertFalse(demo_payment_ready())
+            self.app.config["TOSS_DEMO_CHECKOUT_ENABLED"] = "true"
+            self.assertTrue(demo_payment_ready())
+            for key, value in (
+                ("TOSS_CLIENT_KEY", "live_gck_client"),
+                ("TOSS_SECRET_KEY", "live_gsk_secret"),
+                ("CHECKOUT_PRODUCTION_SUPABASE_URL", "https://example.supabase.co"),
+                ("SUPABASE_URL", "https://other.supabase.co"),
+            ):
+                original = self.app.config[key]
+                self.app.config[key] = value
+                self.assertFalse(demo_payment_ready())
+                self.app.config[key] = original
+
+    def test_demo_checkout_confirms_payment_without_creating_an_order(self):
+        token = self.csrf_token()
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+        self.app.config.update(
+            SUPABASE_URL="https://production.supabase.co",
+            TOSS_DEMO_CHECKOUT_ENABLED="true",
+            TOSS_CLIENT_KEY="test_gck_client",
+            TOSS_SECRET_KEY="test_gsk_secret",
+        )
+        user_client = MagicMock()
+        items = [{
+            "name": "티셔츠", "color": "블랙", "size": "M", "price": 20000,
+            "quantity": 1, "subtotal": 20000, "stock": 3,
+        }]
+        with patch("routes.auth.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.user_supabase_client", return_value=user_client), \
+             patch("routes.shop.get_cart_items", return_value=items), \
+             patch("routes.shop.create_pending_order") as create_order, \
+             patch("routes.shop.finalize_toss_payment") as finalize:
+            page = self.client.get("/checkout")
+            self.assertIn("실제 주문이나 청구가 발생하지 않으며".encode(), page.data)
+            self.assertNotRegex(page.get_data(as_text=True), r'id="checkout-submit"[^>]*disabled')
+            response = self.client.post("/checkout", data={
+                "csrf_token": token, "name": "테스트", "phone": "010-1234-5678",
+                "address": "테스트 주소입니다",
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b'id="payment-method"', response.data)
+            self.assertIn("실제 주문이 생성되지 않으며".encode(), response.data)
+            with self.client.session_transaction() as store_session:
+                order_id = store_session["toss_demo_order"]["order_id"]
+            payment = {
+                "paymentKey": "payment-1", "orderId": order_id,
+                "totalAmount": 23000, "status": "DONE",
+            }
+            with patch("routes.shop.confirm_toss_payment", return_value=payment) as confirm:
+                url = f"/payment/demo/success?paymentKey=payment-1&orderId={order_id}&amount=23000"
+                result = self.client.get(url)
+                self.assertEqual(result.status_code, 200)
+                self.assertIn("테스트 결제가 완료됐어요".encode(), result.data)
+                self.assertIn("실제 청구나 주문은 발생하지 않았습니다".encode(), result.data)
+                self.assertEqual(self.client.get(url).status_code, 200)
+                confirm.assert_called_once_with("test_gsk_secret", "payment-1", order_id, 23000)
+            create_order.assert_not_called()
+            finalize.assert_not_called()
+            user_client.rpc.assert_not_called()
+            user_client.table.return_value.update.assert_not_called()
+            user_client.table.return_value.delete.assert_not_called()
+
+    def test_demo_callback_rejects_tampered_amount_and_unverified_result(self):
+        from routes.payment import TossPaymentProblem
+
+        with self.client.session_transaction() as store_session:
+            store_session["user_id"] = "user-1"
+            store_session["auth_session_id"] = "valid-session"
+            store_session["toss_demo_order"] = {
+                "order_id": "demo-order-1", "user_id": "user-1",
+                "amount": 23000, "status": "ready",
+            }
+        self.app.config.update(
+            SUPABASE_URL="https://production.supabase.co",
+            TOSS_DEMO_CHECKOUT_ENABLED="true",
+            TOSS_CLIENT_KEY="test_gck_client",
+            TOSS_SECRET_KEY="test_gsk_secret",
+        )
+        with patch("routes.auth.user_supabase_client", return_value=MagicMock()), \
+             patch("routes.shop.user_supabase_client", return_value=MagicMock()), \
+             patch("routes.shop.confirm_toss_payment") as confirm:
+            url = "/payment/demo/success?paymentKey=payment-1&orderId=demo-order-1&amount="
+            self.assertEqual(self.client.get(url + "1").status_code, 400)
+            confirm.assert_not_called()
+            confirm.side_effect = TossPaymentProblem("확인할 수 없습니다.", 503, True)
+            self.assertEqual(self.client.get(url + "23000").location, "/cart")
+            self.assertEqual(self.client.get(url + "23000").status_code, 409)
 
     def test_toss_test_checkout_rejects_live_keys(self):
         from routes.shop import test_payment_ready

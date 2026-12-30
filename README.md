@@ -101,6 +101,13 @@ Callback URL을 등록하세요.
 
 ## 장바구니와 주문 배포
 
+운영 계정으로 토스 테스트 결제 화면만 체험하려면 앱 DB 주소가 운영 DB 주소와 일치하고,
+테스트 DB 주소는 운영 DB와 달라야 합니다. `TOSS_CLIENT_KEY`와
+`TOSS_SECRET_KEY`에는 같은 세트의 주문서형 테스트 키(`test_gck_`, `test_gsk_`)를
+사용하세요. 이 경로는 토스 테스트 승인만 수행하며 실제 주문, 재고, 장바구니를
+변경하지 않습니다. 테스트 결제 결과는 현재 브라우저 세션에서만 확인할 수 있습니다.
+이 기능을 끄려면 `TOSS_DEMO_CHECKOUT_ENABLED=false`로 설정하세요.
+
 더미 결제는 별도 테스트 Supabase DB에서 사용할 수 있습니다. 테스트 DB에 필요한
 기본 테이블과 데이터를 준비하고 `supabase/migrations/202612290001_checkout.sql`,
 `supabase/migrations/202612290002_checkout_memo.sql`,

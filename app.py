@@ -18,7 +18,7 @@ class RedactingRequestHandler(WSGIRequestHandler):
         clean_path = path.partition("?")[0]
         if clean_path not in (
             "/auth/confirm", "/auth/reset-password", "/auth/callback",
-            "/payment/success", "/payment/fail",
+            "/payment/success", "/payment/fail", "/payment/demo/success", "/payment/demo/fail",
         ):
             return super().log_request(code, size)
         try:
@@ -44,6 +44,7 @@ def create_app(test_config=None):
         CHECKOUT_TEST_SECRET_KEY=os.environ.get("CHECKOUT_TEST_SECRET_KEY", ""),
         TOSS_CLIENT_KEY=os.environ.get("TOSS_CLIENT_KEY", ""),
         TOSS_SECRET_KEY=os.environ.get("TOSS_SECRET_KEY", ""),
+        TOSS_DEMO_CHECKOUT_ENABLED=os.environ.get("TOSS_DEMO_CHECKOUT_ENABLED", "true"),
         CHECKOUT_UNPAID_ENABLED=os.environ.get("CHECKOUT_UNPAID_ENABLED", ""),
         CHECKOUT_UNPAID_SECRET_KEY=os.environ.get("CHECKOUT_UNPAID_SECRET_KEY", ""),
         SITE_URL=os.getenv("SITE_URL", "http://localhost:5000").rstrip("/"),
