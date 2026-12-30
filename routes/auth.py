@@ -696,7 +696,7 @@ def has_email_identity(user):
 
 def get_profile():
     client = user_supabase_client()
-    profiles = client.table("profiles").select("full_name,email,phone").eq(
+    profiles = client.table("profiles").select("full_name,email,phone,role").eq(
         "id", session["user_id"]
     ).limit(1).execute().data
     return profiles[0] if profiles else None

@@ -51,7 +51,8 @@ python -m unittest discover -s tests -v
 
 ## 관리자 대시보드
 
-`/admin`은 `profiles.role`이 `admin`인 계정만 접근할 수 있습니다. 전체 통계는
+`/admin`은 `profiles.role`이 `admin`인 계정만 접근할 수 있습니다. 관리자는 로그인 후
+마이페이지의 **관리자 대시보드** 버튼으로 이동할 수 있습니다. 전체 통계는
 `supabase/migrations/202612300004_admin_dashboard.sql`을 해당 Supabase DB에 적용한
 후 조회할 수 있습니다. 이 마이그레이션은 일반 사용자의 프로필 수정 권한을
 이름과 전화번호로 제한하며, 관리자 여부를 DB에서도 확인합니다. 적용 전에 기존

@@ -463,7 +463,7 @@ class AuthTestCase(unittest.TestCase):
             with patch("routes.auth.user_supabase_client", return_value=client):
                 self.assertIsNone(get_profile())
         client.table.assert_called_once_with("profiles")
-        client.table.return_value.select.assert_called_once_with("full_name,email,phone")
+        client.table.return_value.select.assert_called_once_with("full_name,email,phone,role")
         client.table.return_value.select.return_value.eq.assert_called_once_with("id", "user-1")
 
     def test_admin_requires_login_even_when_used_alone(self):
@@ -625,6 +625,16 @@ class AuthTestCase(unittest.TestCase):
             self.assertIn(text, html)
         self.assertNotIn("이 페이지는 실습이 진행되며 내용이 채워집니다", html)
         self.assertIn('action="/mypage/profile"', html)
+
+    def test_mypage_admin_dashboard_link_only_for_admin(self):
+        self.post("/auth/login", email="test@example.com", password="secret123")
+        for role, expected in (("admin", True), ("user", False), (None, False)):
+            with self.subTest(role=role):
+                profile = {"full_name": "홍길동", "email": "test@example.com", "phone": None, "role": role}
+                with patch("routes.auth.get_profile", return_value=profile):
+                    response = self.client.get("/mypage?tab=orders")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual('href="/admin">관리자 대시보드</a>' in response.get_data(as_text=True), expected)
 
     def test_orders_query_is_scoped_and_sorted(self):
         client = Mock()
